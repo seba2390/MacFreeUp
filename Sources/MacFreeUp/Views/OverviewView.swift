@@ -87,6 +87,8 @@ private struct TargetCard: View {
 
     var body: some View {
         let busy = model.busyTargets.contains(target.id)
+        let _ = model.runningAppsRevision
+        let blocker = target.runningBlocker
         Card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
@@ -108,6 +110,10 @@ private struct TargetCard: View {
                         Button("Needs Full Disk Access…") { model.openFullDiskAccess() }
                             .buttonStyle(.link)
                             .font(.caption)
+                    } else if let blocker {
+                        Label("Quit \(blocker) first", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     } else if let note = target.note {
                         Label(note, systemImage: "info.circle")
                             .font(.caption)
@@ -118,7 +124,8 @@ private struct TargetCard: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Button("Clean…") { confirm = true }
-                            .disabled((target.size ?? 0) < 1_000_000 || target.blocked)
+                            .disabled((target.size ?? 0) < 1_000_000 || target.blocked || blocker != nil)
+                            .help(blocker.map { "Quit \($0) before cleaning this" } ?? "")
                     }
                 }
             }
@@ -128,9 +135,11 @@ private struct TargetCard: View {
                             isPresented: $confirm) {
             Button("Delete", role: .destructive) { model.clean(target) }
         } message: {
-            Text("The contents of these folders are deleted permanently:\n"
+            Text((target.olderThanDays == nil
+                    ? "The contents of these folders are deleted permanently:\n"
+                    : "Old files in these folders are deleted permanently:\n")
                  + target.existingPaths.map(Fmt.tilde).joined(separator: "\n")
-                 + "\n\nThey're recreated when needed.")
+                 + "\n\n" + (target.warning ?? "They're recreated when needed."))
         }
     }
 

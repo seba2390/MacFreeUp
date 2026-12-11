@@ -6,9 +6,12 @@ SwiftUI, no dependencies, ~1 MB, Apple Silicon only (macOS 14+).
 ## Pages
 
 - **Overview**: free space at a glance, plus one-click **Quick clean** cards for caches that tools
-  recreate on their own (uv/pip, npm/Yarn/pnpm/Bun, Cargo, Homebrew, Go, Xcode DerivedData,
-  Playwright browsers, browser caches, app-updater leftovers, logs, Trash). Each card shows its size
-  and asks for confirmation, listing exactly which folders it empties.
+  recreate on their own (Bazel, uv/pip, npm/Yarn/pnpm/Bun, Cargo, Homebrew, Go, Xcode DerivedData,
+  Playwright browsers, browser caches, app-updater leftovers, logs, Trash), Claude's Cowork VM image,
+  and Claude Code / Codex conversation logs older than 30 days. Each card shows its size and asks for
+  confirmation, listing exactly which folders it touches. Cards whose app must be closed first
+  (Claude, Xcode, browsers) stay disabled while that app runs. Read-only build trees (Bazel) are
+  made writable before deletion.
 - **Explorer**: folders sorted by size with proportional bars. Double-click to go in, ⌘↑ to go up,
   right-click to show in Finder, copy the path or move to the Trash.
 - **Build Artifacts**: every rebuildable folder found in the scan (Rust `target/` next to a
@@ -42,7 +45,8 @@ For scale: `~/GitHub` (660k files, 100 GB) scans in about 6 seconds.
 ./make-app.sh --install   # builds build/MacFreeUp.app and copies it to ~/Applications
 ```
 
-Requires the Xcode command-line tools (Swift 5.10+).
+Requires the Xcode command-line tools (Swift 5.10+). The icon is drawn in code by
+`scripts/make-icon.swift`; run `scripts/make-icon.sh` to regenerate `Resources/AppIcon.icns`.
 
 Headless check without UI:
 

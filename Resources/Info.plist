@@ -8,6 +8,8 @@
     <string>MacFreeUp</string>
     <key>CFBundleExecutable</key>
     <string>MacFreeUp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.seba2390.MacFreeUp</string>
     <key>CFBundleName</key>

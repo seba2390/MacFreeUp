@@ -156,8 +156,9 @@ enum Walker {
     }
 
     /// Total size of a folder without building a tree. `readable` is false when macOS
-    /// privacy protection blocks the folder itself.
-    static func quickSize(_ path: String) -> (bytes: Int64, readable: Bool) {
+    /// privacy protection blocks the folder itself. With `olderThan`, only files last
+    /// modified before that date are counted.
+    static func quickSize(_ path: String, olderThan: Date? = nil) -> (bytes: Int64, readable: Bool) {
         var st = stat()
         guard lstat(path, &st) == 0 else { return (0, true) }
         guard let cpath = strdup(path) else { return (0, true) }
@@ -170,7 +171,12 @@ enum Walker {
         while let ent = fts_read(fts) {
             switch Int32(ent.pointee.fts_info) {
             case FTS_D, FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
-                if let s = ent.pointee.fts_statp { total += Int64(s.pointee.st_blocks) * 512 }
+                guard let s = ent.pointee.fts_statp else { continue }
+                if let olderThan {
+                    guard Int32(ent.pointee.fts_info) == FTS_F,
+                          date(s.pointee.st_mtimespec) < olderThan else { continue }
+                }
+                total += Int64(s.pointee.st_blocks) * 512
             case FTS_DNR:
                 if ent.pointee.fts_level == 0 { readable = false }
             default:

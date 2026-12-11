@@ -54,6 +54,8 @@ final class AppModel {
     var busyTargets: Set<String> = []
     var isDeleting = false
     var volume = VolumeInfo.read()
+    /// Bumped when apps launch or quit, so "quit X first" states refresh.
+    var runningAppsRevision = 0
     var searchText = ""
     var searchHits: [SearchHit] = []
     var message: String?
@@ -68,9 +70,21 @@ final class AppModel {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var scanStart = Date()
     @ObservationIgnored private var searchGeneration = 0
+    @ObservationIgnored private let measureQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 3
+        q.qualityOfService = .utility
+        return q
+    }()
 
     init() {
         measureTargets()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.runningAppsRevision &+= 1
+            }
+        }
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--scan"), i + 1 < args.count {
             let path = (args[i + 1] as NSString).expandingTildeInPath
@@ -253,7 +267,7 @@ final class AppModel {
             var failed: [String] = []
             for (d, p) in items {
                 do {
-                    try FileManager.default.removeItem(atPath: p)
+                    try CleanTarget.forceRemove(p)
                     done.append(d)
                 } catch {
                     failed.append((p as NSString).lastPathComponent)
@@ -313,9 +327,10 @@ final class AppModel {
 
     func measureTargets(ids: Set<String>? = nil) {
         let snapshot = targets.filter { ids == nil || ids!.contains($0.id) }
-        DispatchQueue.global(qos: .utility).async {
-            for t in snapshot {
-                let r = CleanTarget.measure(t.paths)
+        // Measured in parallel so one huge cache (Bazel sandboxes) doesn't hold up the rest.
+        for t in snapshot {
+            measureQueue.addOperation {
+                let r = CleanTarget.measure(t)
                 DispatchQueue.main.async {
                     guard let i = self.targets.firstIndex(where: { $0.id == t.id }) else { return }
                     self.targets[i].size = r.bytes
@@ -329,15 +344,8 @@ final class AppModel {
         busyTargets.insert(target.id)
         let before = target.size ?? 0
         DispatchQueue.global(qos: .userInitiated).async {
-            var failed = 0
-            let fm = FileManager.default
-            for p in target.paths {
-                guard let items = try? fm.contentsOfDirectory(atPath: p) else { continue }
-                for item in items {
-                    do { try fm.removeItem(atPath: p + "/" + item) } catch { failed += 1 }
-                }
-            }
-            let after = CleanTarget.measure(target.paths)
+            let failed = CleanTarget.clean(target)
+            let after = CleanTarget.measure(target)
             DispatchQueue.main.async {
                 if let i = self.targets.firstIndex(where: { $0.id == target.id }) {
                     self.targets[i].size = after.bytes
