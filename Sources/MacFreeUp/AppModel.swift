@@ -516,12 +516,92 @@ final class AppModel {
         // Measured in parallel so one huge cache (Bazel sandboxes) doesn't hold up the rest.
         for t in snapshot {
             guard !measuringTargets.contains(t.id) else { continue }
+            if t.liveMeasure {
+                startLiveMeasure(t)
+                continue
+            }
             measuringTargets.insert(t.id)
             measureQueue.addOperation {
                 let r = CleanTarget.measure(t)
                 DispatchQueue.main.async { self.store(t.id, r) }
             }
         }
+    }
+
+    // MARK: Live measuring
+
+    /// Running totals for targets measured live (Bazel output bases with millions of files).
+    private final class LiveMeasure {
+        var scanners: [Scanner] = []
+        /// Bytes of plain files among the paths, counted up front.
+        var fixedBytes: Int64 = 0
+        var remaining = 0
+        var blocked = false
+        var incomplete = false
+        var timer: Timer?
+
+        var bytes: Int64 { scanners.reduce(fixedBytes) { $0 + $1.progress.snapshot.bytes } }
+        var files: Int { scanners.reduce(0) { $0 + $1.progress.snapshot.files } }
+    }
+
+    @ObservationIgnored private var liveMeasures: [String: LiveMeasure] = [:]
+    /// Files counted so far, per live-measured target.
+    var liveFileCounts: [String: Int] = [:]
+
+    func isLiveMeasuring(_ id: String) -> Bool { liveFileCounts[id] != nil }
+
+    static let liveUpdateInterval: TimeInterval = 5
+
+    private func startLiveMeasure(_ t: CleanTarget) {
+        guard liveMeasures[t.id] == nil else { return }
+        let live = LiveMeasure()
+        liveMeasures[t.id] = live
+        measuringTargets.insert(t.id)
+        liveFileCounts[t.id] = 0
+        for p in t.paths {
+            var st = stat()
+            guard lstat(p, &st) == 0 else { continue }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                live.fixedBytes += Int64(st.st_blocks) * 512
+                continue
+            }
+            live.remaining += 1
+            let s = Scanner.startMeasuring(p, threads: 4, budget: nil) { _, readable, complete in
+                DispatchQueue.main.async {
+                    if !readable { live.blocked = true }
+                    if !complete { live.incomplete = true }
+                    live.remaining -= 1
+                    if live.remaining == 0 { self.finishLiveMeasure(t.id, live) }
+                }
+            }
+            live.scanners.append(s)
+        }
+        if live.remaining == 0 {
+            finishLiveMeasure(t.id, live)
+            return
+        }
+        live.timer = Timer.scheduledTimer(withTimeInterval: Self.liveUpdateInterval, repeats: true) { [weak self] _ in
+            guard let self, let i = self.targets.firstIndex(where: { $0.id == t.id }) else { return }
+            self.targets[i].size = live.bytes
+            self.targets[i].partial = true
+            self.targets[i].stale = false
+            self.liveFileCounts[t.id] = live.files
+        }
+    }
+
+    /// Stops a live measurement; the size so far is kept as a lower bound.
+    func stopMeasuring(_ id: String) {
+        guard let live = liveMeasures[id] else { return }
+        live.incomplete = true
+        live.scanners.forEach { $0.cancel() }
+    }
+
+    private func finishLiveMeasure(_ id: String, _ live: LiveMeasure) {
+        guard liveMeasures[id] === live else { return }
+        live.timer?.invalidate()
+        liveMeasures[id] = nil
+        liveFileCounts[id] = nil
+        store(id, CleanTarget.Measurement(bytes: live.bytes, blocked: live.blocked, partial: live.incomplete))
     }
 
     private func store(_ id: String, _ r: CleanTarget.Measurement) {
@@ -547,7 +627,10 @@ final class AppModel {
     func clean(_ list: [CleanTarget]) {
         let list = list.filter { !busyTargets.contains($0.id) }
         guard !list.isEmpty else { return }
-        for t in list { busyTargets.insert(t.id) }
+        for t in list {
+            busyTargets.insert(t.id)
+            stopMeasuring(t.id)
+        }
         let paths = list.flatMap(\.existingPaths)
         DispatchQueue.global(qos: .userInitiated).async {
             var freed: Int64 = 0

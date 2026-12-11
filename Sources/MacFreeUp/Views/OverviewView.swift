@@ -390,6 +390,9 @@ private struct TargetRow: View {
             Spacer(minLength: 8)
             sizeLabel(measuring: measuring)
                 .frame(minWidth: 64, alignment: .trailing)
+            if target.liveMeasure {
+                liveButton
+            }
             Group {
                 if busy {
                     ProgressView().controlSize(.small).frame(width: 56)
@@ -430,8 +433,36 @@ private struct TargetRow: View {
         }
     }
 
+    /// Stop while measuring live; measure again after it was stopped.
+    @ViewBuilder private var liveButton: some View {
+        if model.isLiveMeasuring(target.id) {
+            Button {
+                model.stopMeasuring(target.id)
+            } label: {
+                Image(systemName: "stop.circle.fill").symbolRenderingMode(.hierarchical)
+            }
+            .buttonStyle(.borderless)
+            .help("Stop measuring and keep the size so far")
+        } else if target.partial {
+            Button {
+                model.measureTargets(ids: [target.id])
+            } label: {
+                Image(systemName: "arrow.clockwise.circle")
+            }
+            .buttonStyle(.borderless)
+            .help("Measure again, to the end")
+        }
+    }
+
     @ViewBuilder private func status(blocker: String?) -> some View {
-        if target.blocked {
+        if let files = model.liveFileCounts[target.id] {
+            Text(files == 0 ? "Measuring… first update in \(Int(AppModel.liveUpdateInterval)) s"
+                            : "Measuring… \(Fmt.count(files)) files so far, updates every \(Int(AppModel.liveUpdateInterval)) s")
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        } else if target.partial && target.liveMeasure {
+            Text("Measuring stopped; at least this much").foregroundStyle(.secondary)
+        } else if target.blocked {
             Label("Needs Full Disk Access", systemImage: "lock.fill").foregroundStyle(.secondary)
         } else if let blocker {
             Label("Quit \(blocker) to clear", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
@@ -449,14 +480,15 @@ private struct TargetRow: View {
             Image(systemName: "lock.fill").foregroundStyle(.tertiary)
         } else if let s = target.size {
             HStack(spacing: 4) {
-                if measuring && target.stale { ProgressView().controlSize(.mini) }
+                if measuring { ProgressView().controlSize(.mini) }
                 Text(s == 0 ? "Empty" : (target.partial ? "≥ " : "") + Fmt.size(s))
                     .font(.body.monospacedDigit().weight(s >= 1_000_000_000 ? .semibold : .regular))
                     .foregroundStyle(s == 0 ? .tertiary : (s >= 1_000_000_000 ? .primary : .secondary))
                     .opacity(target.stale ? 0.55 : 1)
             }
             .help(target.stale ? "From the last measurement; updating…"
-                  : target.partial ? "At least this much. It holds so many files that measuring stopped after \(Int(target.measureBudget)) s." : "")
+                  : target.partial ? (target.liveMeasure ? "At least this much; measuring is still running or was stopped."
+                                     : "At least this much. It holds so many files that measuring stopped after \(Int(target.measureBudget)) s.") : "")
         } else if measuring {
             ProgressView().controlSize(.small)
         } else {

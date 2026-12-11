@@ -52,6 +52,8 @@ struct CleanTarget: Identifiable {
     var engine: TargetEngine = .folders
     /// Seconds to spend measuring before showing a lower bound (folders with millions of files).
     var measureBudget: TimeInterval = 30
+    /// Measured with no time limit, showing the running total every few seconds, and stoppable.
+    var liveMeasure = false
 
     // Measured state
     var size: Int64? = nil
@@ -195,7 +197,7 @@ struct CleanTarget: Identifiable {
                         detail: "Output bases: build outputs, external repositories and sandboxes, one per workspace. Rebuilt on the next build.",
                         symbol: "square.stack.3d.up", category: .developer,
                         paths: bazelOutputBases, note: "Run `bazel shutdown` first",
-                        measureBudget: 8),
+                        measureBudget: 8, liveMeasure: true),
             CleanTarget(id: "bazel-downloads", title: "Bazel downloads",
                         detail: "Repository cache, unpacked Bazel installs and Bazel versions fetched by Bazelisk.",
                         symbol: "square.stack.3d.up", category: .developer,

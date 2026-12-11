@@ -332,6 +332,21 @@ final class Scanner: @unchecked Sendable {
         var st = stat()
         guard lstat(path, &st) == 0 else { return (0, true, true) }
         if (st.st_mode & S_IFMT) != S_IFDIR { return (Int64(st.st_blocks) * 512, true, true) }
+        var result: (Int64, Bool, Bool) = (0, true, true)
+        let done = DispatchSemaphore(value: 0)
+        _ = startMeasuring(path, threads: threads, budget: budget) { b, r, c in
+            result = (b, r, c)
+            done.signal()
+        }
+        done.wait()
+        return result
+    }
+
+    /// Starts measuring the folder at `path` in the background and returns at once. While it
+    /// runs, `progress` has the running total; `onFinish` gets the final size on a pool thread
+    /// (`complete` is false if it was cancelled or ran out of `budget`).
+    static func startMeasuring(_ path: String, threads: Int, budget: TimeInterval?,
+                               onFinish: @escaping (_ bytes: Int64, _ readable: Bool, _ complete: Bool) -> Void) -> Scanner {
         var o = ScanOptions()
         o.depthLimit = 1
         o.threads = threads
@@ -343,12 +358,12 @@ final class Scanner: @unchecked Sendable {
         let root = DirNode(name: path, parent: nil)
         root.attached = true
         root.pendingJobs = 1
-        let done = DispatchSemaphore(value: 0)
-        scanner.start(target: root, path: path) { done.signal() }
-        done.wait()
-        let tree = TreeAssembler()
-        scanner.drain().forEach(tree.apply)
-        return (root.size, !root.unreadable, !scanner.timedOut.isCancelled)
+        scanner.start(target: root, path: path) { [unowned scanner] in
+            let tree = TreeAssembler()
+            scanner.drain().forEach(tree.apply)
+            onFinish(root.size, !root.unreadable, !scanner.cancelFlag.isCancelled)
+        }
+        return scanner
     }
 
     fileprivate func isHardLinkNew(_ id: UInt64) -> Bool { links.insert(id) }
