@@ -60,7 +60,7 @@ enum Benchmark {
         let start = Date()
         let all = CleanTarget.catalog(sessionAgeDays: AppSettings().sessionAgeDays)
         let installed = all.filter(\.isInstalled)
-        var rows: [(CleanTarget, (bytes: Int64, blocked: Bool, unavailable: String?))] = []
+        var rows: [(CleanTarget, CleanTarget.Measurement)] = []
         let lock = NSLock()
         setvbuf(stdout, nil, _IOLBF, 0)
         DispatchQueue.concurrentPerform(iterations: installed.count) { i in
@@ -73,7 +73,7 @@ enum Benchmark {
         for c in CleanCategory.allCases {
             print(c.rawValue)
             for (t, r) in rows.filter({ $0.0.category == c }).sorted(by: { $0.1.bytes > $1.1.bytes }) {
-                let size = r.unavailable ?? (r.blocked ? "blocked" : Fmt.size(r.bytes))
+                let size = r.unavailable ?? (r.blocked ? "blocked" : (r.partial ? "≥ " : "") + Fmt.size(r.bytes))
                 print("  \(size.padding(toLength: 22, withPad: " ", startingAt: 0)) \(t.title)\(t.isSafe ? "" : "  [warning]")")
             }
         }

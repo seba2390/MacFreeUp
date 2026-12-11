@@ -19,6 +19,9 @@ SwiftUI, no dependencies, ~1 MB, Apple Silicon only (macOS 14+).
   Caches**. Bulk actions skip anything with a warning sign (Trash, old sessions, models, Docker
   volumes). After clearing, the item is measured again and its folders in the scan are rescanned.
   Click a row for details and paths. Sizes from the last launch show instantly while they update.
+  Folders with millions of files (Bazel output bases) are measured for at most a few seconds and
+  shown as "≥ size". Clearing is instant: folders are renamed into a hidden holding folder and
+  deleted there in the background on 8 threads (leftovers are finished on the next launch).
 - **Explorer**: folders sorted by size. Double-click to go in, ⌘↑ to go up, hover a row to move it to
   the Trash (with Undo), right-click for Finder, copy path or rescan.
 - **Build Artifacts**: rebuildable folders found by the scan (node_modules, Rust/Maven `target`,

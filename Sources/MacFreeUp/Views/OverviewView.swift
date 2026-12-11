@@ -52,7 +52,14 @@ private struct SummaryCard: View {
                     Spacer()
                     VStack(alignment: .trailing, spacing: 4) {
                         HStack(spacing: 6) {
-                            if measuring { ProgressView().controlSize(.mini) }
+                            if model.freeingSpace {
+                                ProgressView().controlSize(.mini)
+                                Text("Freeing space in the background…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if measuring {
+                                ProgressView().controlSize(.mini)
+                            }
                             Text("CAN BE FREED")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
@@ -441,11 +448,15 @@ private struct TargetRow: View {
         if target.blocked {
             Image(systemName: "lock.fill").foregroundStyle(.tertiary)
         } else if let s = target.size {
-            Text(s == 0 ? "Empty" : Fmt.size(s))
-                .font(.body.monospacedDigit().weight(s >= 1_000_000_000 ? .semibold : .regular))
-                .foregroundStyle(s == 0 ? .tertiary : (s >= 1_000_000_000 ? .primary : .secondary))
-                .opacity(target.stale ? 0.55 : 1)
-                .help(target.stale ? "From the last measurement; updating…" : "")
+            HStack(spacing: 4) {
+                if measuring && target.stale { ProgressView().controlSize(.mini) }
+                Text(s == 0 ? "Empty" : (target.partial ? "≥ " : "") + Fmt.size(s))
+                    .font(.body.monospacedDigit().weight(s >= 1_000_000_000 ? .semibold : .regular))
+                    .foregroundStyle(s == 0 ? .tertiary : (s >= 1_000_000_000 ? .primary : .secondary))
+                    .opacity(target.stale ? 0.55 : 1)
+            }
+            .help(target.stale ? "From the last measurement; updating…"
+                  : target.partial ? "At least this much. It holds so many files that measuring stopped after \(Int(target.measureBudget)) s." : "")
         } else if measuring {
             ProgressView().controlSize(.small)
         } else {

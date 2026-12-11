@@ -73,6 +73,8 @@ final class AppModel {
     var toast: ToastMessage?
     /// Folders being rescanned on their own (after a clean, or on request).
     var refreshingPaths: Set<String> = []
+    /// Deleted folders are still being removed from disk in the background.
+    var freeingSpace = false
 
     @ObservationIgnored private var assembler = TreeAssembler()
     @ObservationIgnored private var scanner: Scanner?
@@ -91,6 +93,11 @@ final class AppModel {
 
     init() {
         observedSessionAge = settings.sessionAgeDays
+        Deleter.shared.onChange = { [weak self] busy in
+            self?.freeingSpace = busy
+            self?.volume = .read()
+        }
+        Deleter.shared.resumeLeftovers()
         loadTargets()
         measureTargets()
         let center = NSWorkspace.shared.notificationCenter
@@ -517,13 +524,14 @@ final class AppModel {
         }
     }
 
-    private func store(_ id: String, _ r: (bytes: Int64, blocked: Bool, unavailable: String?)) {
+    private func store(_ id: String, _ r: CleanTarget.Measurement) {
         measuringTargets.remove(id)
         guard let i = targets.firstIndex(where: { $0.id == id }) else { return }
         targets[i].size = r.unavailable == nil ? r.bytes : nil
         targets[i].blocked = r.blocked
         targets[i].unavailable = r.unavailable
         targets[i].stale = false
+        targets[i].partial = r.partial
         var cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
         if r.unavailable == nil { cache[id] = NSNumber(value: r.bytes) } else { cache[id] = nil }
         UserDefaults.standard.set(cache, forKey: Self.sizeCacheKey)

@@ -50,6 +50,8 @@ struct CleanTarget: Identifiable {
     /// warning aren't part of "Clean all".
     var warning: String? = nil
     var engine: TargetEngine = .folders
+    /// Seconds to spend measuring before showing a lower bound (folders with millions of files).
+    var measureBudget: TimeInterval = 30
 
     // Measured state
     var size: Int64? = nil
@@ -58,6 +60,8 @@ struct CleanTarget: Identifiable {
     var unavailable: String? = nil
     /// `size` comes from the previous launch and is being re-measured.
     var stale = false
+    /// Measuring stopped at `measureBudget`: `size` is a lower bound.
+    var partial = false
 
     var existingPaths: [String] { paths.filter { FileManager.default.fileExists(atPath: $0) } }
 
@@ -118,6 +122,13 @@ struct CleanTarget: Identifiable {
         let androidStudio = children(of: c + "/Google") { $0.hasPrefix("AndroidStudio") }
             + children(of: h + "/Library/Logs/Google") { $0.hasPrefix("AndroidStudio") }
         let age = sessionAgeDays
+        // Bazel keeps one output base per workspace (a 32-character hash) next to shared
+        // `cache` and `install` folders, in one of these places depending on version and setup.
+        let user = "_bazel_" + NSUserName()
+        let bazelUsers = [c + "/bazel/" + user, "/private/var/tmp/" + user, h + "/.cache/bazel/" + user]
+        let bazelOutputBases = bazelUsers.flatMap { dir in
+            children(of: dir) { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
+        }
 
         return [
             // MARK: System & apps
@@ -180,10 +191,16 @@ struct CleanTarget: Identifiable {
             CleanTarget(id: "docker-volumes", title: "Docker unused volumes", detail: "Volumes no container uses. They can hold data, like databases.",
                         symbol: "externaldrive", category: .developer,
                         warning: "Data in these volumes is lost for good.", engine: .docker(.volumes)),
-            CleanTarget(id: "bazel", title: "Bazel", detail: "Downloaded dependencies, build outputs and sandboxes, plus Bazel versions fetched by Bazelisk.",
+            CleanTarget(id: "bazel", title: "Bazel build outputs",
+                        detail: "Output bases: build outputs, external repositories and sandboxes, one per workspace. Rebuilt on the next build.",
                         symbol: "square.stack.3d.up", category: .developer,
-                        paths: [c + "/bazel", c + "/bazelisk", "/private/var/tmp/_bazel_" + NSUserName(),
-                                h + "/.cache/bazel", h + "/.cache/bazelisk", h + "/.cache/rules_python_pycache"],
+                        paths: bazelOutputBases, note: "Run `bazel shutdown` first",
+                        measureBudget: 8),
+            CleanTarget(id: "bazel-downloads", title: "Bazel downloads",
+                        detail: "Repository cache, unpacked Bazel installs and Bazel versions fetched by Bazelisk.",
+                        symbol: "square.stack.3d.up", category: .developer,
+                        paths: bazelUsers.flatMap { [$0 + "/cache", $0 + "/install"] }
+                            + [c + "/bazelisk", h + "/.cache/bazelisk", h + "/.cache/rules_python_pycache"],
                         note: "Run `bazel shutdown` first"),
             CleanTarget(id: "brew", title: "Homebrew", detail: "Installer files Homebrew keeps after installing packages.",
                         symbol: "mug", category: .developer, paths: [c + "/Homebrew"]),
@@ -361,22 +378,43 @@ struct CleanTarget: Identifiable {
 
     // MARK: Measuring & cleaning
 
-    static func measure(_ target: CleanTarget) -> (bytes: Int64, blocked: Bool, unavailable: String?) {
+    struct Measurement {
+        var bytes: Int64 = 0
+        var blocked = false
+        var unavailable: String?
+        /// Stopped at the time budget; `bytes` is a lower bound.
+        var partial = false
+    }
+
+    static func measure(_ target: CleanTarget) -> Measurement {
         switch target.engine {
         case .docker(let scope):
             switch Docker.reclaimable(scope) {
-            case .success(let b): return (b, false, nil)
-            case .failure(let e): return (0, false, e.message)
+            case .success(let b): return Measurement(bytes: b)
+            case .failure(let e): return Measurement(unavailable: e.message)
             }
         case .folders:
-            var total: Int64 = 0
-            var blocked = false
-            for p in target.paths {
-                let r = target.cutoff.map { BulkDir.size(p, olderThan: $0) } ?? Scanner.measure(p)
-                total += r.bytes
-                if !r.readable { blocked = true }
+            var m = Measurement()
+            let deadline = Date().addingTimeInterval(target.measureBudget)
+            // The paths are measured side by side, sharing one time budget.
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: target.paths.count) { i in
+                let p = target.paths[i]
+                let budget = max(deadline.timeIntervalSinceNow, 0.5)
+                let r: (bytes: Int64, readable: Bool, complete: Bool)
+                if let cutoff = target.cutoff {
+                    let x = BulkDir.size(p, olderThan: cutoff)
+                    r = (x.bytes, x.readable, true)
+                } else {
+                    r = Scanner.measure(p, threads: 4, budget: budget)
+                }
+                lock.lock()
+                m.bytes += r.bytes
+                if !r.readable { m.blocked = true }
+                if !r.complete { m.partial = true }
+                lock.unlock()
             }
-            return (total, blocked, nil)
+            return m
         }
     }
 
@@ -424,15 +462,10 @@ struct CleanTarget: Identifiable {
         return failed
     }
 
-    /// Removes a file or folder, first making read-only folders writable if needed
-    /// (Bazel and Go mark their output trees read-only).
+    /// Removes a file or folder. Read-only trees (Bazel, Go) are made writable first.
+    /// Instant for the caller: big trees are moved aside and deleted in the background.
     static func forceRemove(_ path: String) throws {
-        do {
-            try FileManager.default.removeItem(atPath: path)
-        } catch {
-            _ = Tools.run("/bin/chmod", ["-R", "u+w", path], timeout: 120)
-            try FileManager.default.removeItem(atPath: path)
-        }
+        try Deleter.shared.remove(path)
     }
 }
 

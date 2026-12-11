@@ -190,6 +190,8 @@ struct ScanOptions {
     var bigFileThreshold: Int64 = 50 * 1024 * 1024
     var threads = 4
     var qos: QualityOfService = .utility
+    /// Stop when this passes; `Scanner.timedOut` then says the totals are incomplete.
+    var deadline: Date?
     /// Never opened: cloud mounts and system mount points.
     var skipPaths: Set<String> = []
     /// Never opened, and reported: folders macOS would ask permission for.
@@ -238,6 +240,8 @@ final class Scanner: @unchecked Sendable {
     let options: ScanOptions
     let progress = ScanProgress()
     let cancelFlag = CancelFlag()
+    /// Stopped because `options.deadline` passed.
+    let timedOut = CancelFlag()
     private let queue = OperationQueue()
     private let lock = NSLock()
     private var queued = 0
@@ -323,16 +327,18 @@ final class Scanner: @unchecked Sendable {
     /// Total size of a folder, measured on several threads (used for the clean targets, some of
     /// which, like Bazel's output base, hold millions of files). `readable` is false when macOS
     /// privacy protection blocks the folder itself.
-    static func measure(_ path: String, threads: Int = 4) -> (bytes: Int64, readable: Bool) {
+    /// Gives up after `budget` seconds; `complete` is then false and `bytes` a lower bound.
+    static func measure(_ path: String, threads: Int = 6, budget: TimeInterval? = nil) -> (bytes: Int64, readable: Bool, complete: Bool) {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return (0, true) }
-        if (st.st_mode & S_IFMT) != S_IFDIR { return (Int64(st.st_blocks) * 512, true) }
+        guard lstat(path, &st) == 0 else { return (0, true, true) }
+        if (st.st_mode & S_IFMT) != S_IFDIR { return (Int64(st.st_blocks) * 512, true, true) }
         var o = ScanOptions()
         o.depthLimit = 1
         o.threads = threads
         o.qos = .utility
         o.bigFileThreshold = .max
         o.skipPaths = Privacy.skipPaths
+        o.deadline = budget.map { Date().addingTimeInterval($0) }
         let scanner = Scanner(options: o)
         let root = DirNode(name: path, parent: nil)
         root.attached = true
@@ -342,7 +348,7 @@ final class Scanner: @unchecked Sendable {
         done.wait()
         let tree = TreeAssembler()
         scanner.drain().forEach(tree.apply)
-        return (root.size, !root.unreadable)
+        return (root.size, !root.unreadable, !scanner.timedOut.isCancelled)
     }
 
     fileprivate func isHardLinkNew(_ id: UInt64) -> Bool { links.insert(id) }
@@ -390,6 +396,10 @@ private final class Walk {
         if dirsSinceCheck >= 64 || pendingFiles > 4096 {
             dirsSinceCheck = 0
             finish()
+            if let d = options.deadline, Date() > d {
+                scanner.timedOut.cancel()
+                scanner.cancelFlag.cancel()
+            }
             cancelled = scanner.cancelFlag.isCancelled
         }
         return !cancelled
