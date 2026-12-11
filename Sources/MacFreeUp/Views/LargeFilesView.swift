@@ -22,7 +22,7 @@ struct LargeFilesView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Large Files").font(.title2.bold())
-                    Text("Every file of 50 MB or more in \(Fmt.tilde(model.scanRoot)).")
+                    Text("Every file of \(model.settings.bigFileMB) MB or more in \(Fmt.tilde(model.scanRoot)), including ones below the folder depth limit.")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -32,7 +32,7 @@ struct LargeFilesView: View {
             if model.root == nil {
                 ScanPrompt()
             } else if rows.isEmpty {
-                ContentUnavailableView(model.isScanning ? "Still scanning…" : "No files of 50 MB or more",
+                ContentUnavailableView(model.isScanning ? "Still scanning…" : "No files of \(model.settings.bigFileMB) MB or more",
                                        systemImage: "doc")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -51,6 +51,17 @@ struct LargeFilesView: View {
                         .width(min: 90, ideal: 130)
                     TableColumn("Size", value: \.size) { f in Text(Fmt.size(f.size)).monospacedDigit() }
                         .width(min: 70, ideal: 90)
+                    TableColumn("") { f in
+                        Button {
+                            model.trash(dirs: [], files: [f])
+                            selection.remove(f.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Move to Trash")
+                    }
+                    .width(28)
                 }
                 .contextMenu(forSelectionType: FileItem.ID.self) { ids in
                     let chosen = rows.filter { ids.contains($0.id) }

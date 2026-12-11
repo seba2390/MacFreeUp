@@ -9,7 +9,7 @@ struct ContentView: View {
             List(selection: $model.section) {
                 ForEach(SidebarSection.allCases) { s in
                     Label(s.rawValue, systemImage: s.symbol)
-                        .badge(s == .artifacts ? model.artifacts.count : 0)
+                        .badge(badge(for: s))
                         .tag(s)
                 }
             }
@@ -18,22 +18,38 @@ struct ContentView: View {
         } detail: {
             detail
                 .toolbar {
-                    ToolbarItem(placement: .primaryAction) { ScanControls() }
+                    ToolbarItem(placement: .primaryAction) {
+                        if model.isScanning { ScanStatusPill() } else { ScanMenu() }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        SettingsLink { Label("Settings", systemImage: "gearshape") }
+                            .help("Settings (⌘,)")
+                    }
                 }
         }
         .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search folders & large files")
         .onChange(of: model.searchText) { model.runSearch() }
         .overlay(alignment: .bottom) {
-            if let m = model.message {
-                Toast(text: m) { model.message = nil }
+            if let m = model.toast {
+                Toast(message: m)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.snappy, value: model.toast)
         .overlay {
             if model.isDeleting {
                 ProgressView("Deleting…")
                     .padding(24)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
+        }
+    }
+
+    private func badge(for s: SidebarSection) -> Int {
+        switch s {
+        case .artifacts: model.artifacts.count
+        case .largeFiles: model.bigFiles.count
+        default: 0
         }
     }
 
@@ -70,35 +86,75 @@ private struct SidebarDisk: View {
     }
 }
 
-private struct ScanControls: View {
+/// Scan button with a menu for picking the folder and depth.
+private struct ScanMenu: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.isScanning {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("\(Fmt.files(model.progressFiles)) · \(Fmt.size(model.progressBytes))")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Button {
-                    model.cancelScan()
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
+        @Bindable var settings = model.settings
+        Menu {
+            Button("Home Folder") { model.startScan(path: NSHomeDirectory()) }
+            Button("Choose Folder…") { model.chooseAndScan() }
+            Divider()
+            Picker("Folder Depth", selection: $settings.depthLimit) {
+                ForEach([1, 2, 3, 4, 5, 6, 8, 10, 12], id: \.self) { d in
+                    Text("\(d) level\(d == 1 ? "" : "s")").tag(d)
                 }
-                .help("Stop scanning")
+                Divider()
+                Text("No limit").tag(AppSettings.unlimitedDepth)
             }
-        } else {
-            Menu {
-                Button("Home Folder") { model.startScan(path: NSHomeDirectory()) }
-                Button("Choose Folder…") { model.chooseAndScan() }
-            } label: {
-                Label("Scan \(Fmt.shortName(model.scanRoot))", systemImage: "arrow.clockwise")
-            } primaryAction: {
-                model.startScan()
-            }
-            .labelStyle(.titleAndIcon)
-            .help("Click to scan \(Fmt.tilde(model.scanRoot)); use the arrow to pick another folder")
+            Toggle("Measure Deeper Folders", isOn: $settings.measureBeyondLimit)
+        } label: {
+            Label("Scan \(Fmt.shortName(model.scanRoot))", systemImage: "arrow.clockwise")
+        } primaryAction: {
+            model.startScan()
         }
+        .labelStyle(.titleAndIcon)
+        .fixedSize()
+        .help("Scan \(Fmt.tilde(model.scanRoot)), listing folders \(model.settings.depthDescription.lowercased()) deep. Use the arrow for other folders and the depth.")
+    }
+}
+
+/// Compact live status while a scan runs: one line, fixed width, so it fits the toolbar.
+private struct ScanStatusPill: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+                .frame(width: 16, height: 16)
+            Text(Fmt.shortName(model.scanRoot))
+                .fontWeight(.semibold)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 110, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+            Text("\(Fmt.count(model.progressFiles)) files · \(Fmt.size(model.progressBytes))")
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 138, alignment: .leading)
+            Text(Fmt.duration(model.scanElapsed))
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+                .frame(width: 40, alignment: .trailing)
+            Button {
+                model.cancelScan()
+            } label: {
+                Image(systemName: "stop.circle.fill")
+                    .font(.system(size: 15))
+                    .symbolRenderingMode(.hierarchical)
+            }
+            .buttonStyle(.borderless)
+            .help("Stop scanning (⌘.)")
+        }
+        .font(.callout)
+        .padding(.leading, 6)
+        .padding(.trailing, 2)
+        .fixedSize()
+        .help("Scanning \(Fmt.tilde(model.scanRoot)), folders \(model.settings.depthDescription.lowercased()) deep")
     }
 }
 
@@ -113,7 +169,7 @@ struct SearchResultsView: View {
                 Text(hits.isEmpty ? "No matches" : "\(hits.count) matches, largest first")
                     .font(.headline)
                 Spacer()
-                Text("Searches folders and files of 50 MB or more in \(Fmt.tilde(model.scanRoot))")
+                Text("Searches listed folders and files of \(model.settings.bigFileMB) MB or more in \(Fmt.tilde(model.scanRoot))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -124,20 +180,7 @@ struct SearchResultsView: View {
                 ScanPrompt()
             } else {
                 List(hits, selection: $selection) { hit in
-                    HStack(spacing: 10) {
-                        Image(systemName: icon(hit)).foregroundStyle(color(hit)).frame(width: 18)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(hit.name).lineLimit(1)
-                            Text(Fmt.tilde(hit.parentPath))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer()
-                        Text(Fmt.size(hit.size)).monospacedDigit()
-                    }
-                    .padding(.vertical, 1)
+                    SearchRow(hit: hit) { trash([hit]) }
                 }
                 .contextMenu(forSelectionType: ObjectIdentifier.self) { ids in
                     let chosen = hits.filter { ids.contains($0.id) }
@@ -156,12 +199,6 @@ struct SearchResultsView: View {
         }
     }
 
-    private func icon(_ h: SearchHit) -> String {
-        if case .dir = h { return "folder.fill" } else { return "doc.fill" }
-    }
-    private func color(_ h: SearchHit) -> Color {
-        if case .dir = h { return .accentColor } else { return .secondary }
-    }
     private func trash(_ hits: [SearchHit]) {
         var dirs: [DirNode] = []
         var files: [FileItem] = []
@@ -173,5 +210,35 @@ struct SearchResultsView: View {
         }
         model.trash(dirs: dirs, files: files)
         selection = []
+    }
+}
+
+private struct SearchRow: View {
+    let hit: SearchHit
+    let onTrash: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if case .dir = hit {
+                Image(systemName: "folder.fill").foregroundStyle(Color.accentColor).frame(width: 18)
+            } else {
+                Image(systemName: "doc.fill").foregroundStyle(.secondary).frame(width: 18)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(hit.name).lineLimit(1)
+                Text(Fmt.tilde(hit.parentPath))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            Text(Fmt.size(hit.size)).monospacedDigit()
+            RowTrashButton(visible: hovering, action: onTrash)
+        }
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 }

@@ -25,7 +25,7 @@ struct ArtifactsView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Build Artifacts").font(.title2.bold())
-                    Text("Folders that build tools recreate automatically: Rust target, node_modules, Python venvs, .next, Swift .build and Xcode DerivedData.")
+                    Text("Folders build tools recreate on their own: node_modules, Rust and Maven target, Python venvs, Gradle build, Pods, .next, Swift .build, DerivedData and more.")
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -68,9 +68,23 @@ struct ArtifactsView: View {
                     TableColumn("Last activity", value: \.lastActivity) { d in Text(Fmt.ago(d.lastActivity)) }
                         .width(min: 90, ideal: 130)
                     TableColumn("Size", value: \.size) { d in
-                        Text(Fmt.size(d.size)).monospacedDigit()
+                        HStack(spacing: 4) {
+                            Text(Fmt.size(d.size)).monospacedDigit()
+                            if d.pending { ProgressView().controlSize(.mini) }
+                        }
                     }
                     .width(min: 70, ideal: 90)
+                    TableColumn("") { d in
+                        Button {
+                            selection = [d.id]
+                            confirm = true
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Delete this folder…")
+                    }
+                    .width(28)
                 }
                 .contextMenu(forSelectionType: DirNode.ID.self) { ids in
                     let chosen = rows.filter { ids.contains($0.id) }

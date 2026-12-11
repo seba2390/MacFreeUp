@@ -14,8 +14,17 @@ cp .build/arm64-apple-macosx/release/MacFreeUp "$APP/Contents/MacOS/MacFreeUp"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/" || true
 
-# Ad-hoc signature: enough to run locally on Apple Silicon.
-codesign --force --sign - "$APP" >/dev/null
+# Sign with your Apple Development certificate when there is one: macOS then remembers
+# privacy permissions (Full Disk Access, folder prompts) across rebuilds. Otherwise fall back
+# to an ad-hoc signature, which macOS treats as a new app after every build.
+IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')
+if [[ -n "${IDENTITY:-}" ]]; then
+    codesign --force --sign "$IDENTITY" "$APP" >/dev/null
+    echo "Signed with $IDENTITY"
+else
+    codesign --force --sign - --identifier com.seba2390.MacFreeUp "$APP" >/dev/null
+    echo "Signed ad-hoc (no development certificate found)"
+fi
 
 echo "Built $APP ($(du -sh "$APP" | cut -f1))"
 

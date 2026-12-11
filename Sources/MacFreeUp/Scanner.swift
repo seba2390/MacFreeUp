@@ -1,13 +1,155 @@
 import Foundation
 import Darwin
 
-struct WalkOutput {
-    let node: DirNode
-    var dirs: [DirNode] = []
-    var artifacts: [DirNode] = []
-    var files: [FileItem] = []
-    var unreadable = 0
+// MARK: - Bulk directory reading
+
+/// Reads directory entries with `getattrlistbulk`: one system call returns the name, type, size
+/// and dates of many entries at once, which is several times faster than `readdir` + `lstat`
+/// (what `fts` and `du` do) on folders full of small files.
+enum BulkDir {
+    struct Entry {
+        /// Valid only inside the callback.
+        let name: UnsafePointer<UInt8>
+        let nameLength: Int
+        let isDir: Bool
+        let allocated: Int64
+        let mtime: timespec
+        let dev: Int32
+        let fileID: UInt64
+        let linkCount: UInt32
+
+        var string: String {
+            String(decoding: UnsafeBufferPointer(start: name, count: nameLength), as: UTF8.self)
+        }
+    }
+
+    static let bufferSize = 128 * 1024
+
+    // attr.h bit values, spelled out because some don't import into Swift as UInt32.
+    private static let cmnName: UInt32 = 0x0000_0001
+    private static let cmnDevID: UInt32 = 0x0000_0002
+    private static let cmnObjType: UInt32 = 0x0000_0008
+    private static let cmnModTime: UInt32 = 0x0000_0400
+    private static let cmnFileID: UInt32 = 0x0200_0000
+    private static let cmnError: UInt32 = 0x2000_0000
+    private static let cmnReturnedAttrs: UInt32 = 0x8000_0000
+    private static let fileLinkCount: UInt32 = 0x0000_0001
+    private static let fileAllocSize: UInt32 = 0x0000_0004
+    private static let typeDir: UInt32 = 2 // VDIR
+
+    private static let template: attrlist = {
+        var a = attrlist()
+        a.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        a.commonattr = cmnReturnedAttrs | cmnName | cmnError | cmnDevID | cmnObjType | cmnModTime | cmnFileID
+        a.fileattr = fileLinkCount | fileAllocSize
+        return a
+    }()
+
+    /// Calls `body` for every entry of the open directory `fd`. Returns false if it couldn't be read.
+    @discardableResult
+    static func forEach(fd: Int32, buffer: UnsafeMutableRawPointer, _ body: (Entry) -> Void) -> Bool {
+        var al = template
+        while true {
+            let n = getattrlistbulk(fd, &al, buffer, bufferSize, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return true }
+            var entry = UnsafeRawPointer(buffer)
+            for _ in 0..<n {
+                let length = Int(entry.loadUnaligned(as: UInt32.self))
+                // Layout: length, attribute_set_t of returned attributes, then each returned
+                // attribute in bit order, except ATTR_CMN_ERROR, which comes first.
+                let common = entry.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+                let fileAttrs = entry.loadUnaligned(fromByteOffset: 4 + 12, as: UInt32.self)
+                var f = entry + 4 + 20
+                var error: UInt32 = 0
+                if common & cmnError != 0 { error = f.loadUnaligned(as: UInt32.self); f += 4 }
+                var name: UnsafePointer<UInt8>?
+                var nameLength = 0
+                if common & cmnName != 0 {
+                    let offset = Int(f.loadUnaligned(as: Int32.self))
+                    let len = Int(f.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+                    name = (f + offset).assumingMemoryBound(to: UInt8.self)
+                    nameLength = max(len - 1, 0)
+                    f += 8
+                }
+                var dev: Int32 = 0
+                if common & cmnDevID != 0 { dev = f.loadUnaligned(as: Int32.self); f += 4 }
+                var type: UInt32 = 0
+                if common & cmnObjType != 0 { type = f.loadUnaligned(as: UInt32.self); f += 4 }
+                var mtime = timespec()
+                if common & cmnModTime != 0 {
+                    mtime.tv_sec = f.loadUnaligned(as: Int.self)
+                    mtime.tv_nsec = f.loadUnaligned(fromByteOffset: 8, as: Int.self)
+                    f += 16
+                }
+                var fileID: UInt64 = 0
+                if common & cmnFileID != 0 { fileID = f.loadUnaligned(as: UInt64.self); f += 8 }
+                var links: UInt32 = 1
+                if fileAttrs & fileLinkCount != 0 { links = f.loadUnaligned(as: UInt32.self); f += 4 }
+                var allocated: Int64 = 0
+                if fileAttrs & fileAllocSize != 0 { allocated = f.loadUnaligned(as: Int64.self); f += 8 }
+
+                if error == 0, let name, nameLength > 0 {
+                    body(Entry(name: name, nameLength: nameLength, isDir: type == typeDir,
+                               allocated: allocated, mtime: mtime, dev: dev, fileID: fileID, linkCount: links))
+                }
+                entry += length
+            }
+        }
+    }
+
+    static let openFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+    /// Total size of a folder without building a tree, for the clean targets. `readable` is false
+    /// when macOS privacy protection blocks the folder itself. With `olderThan`, only files last
+    /// modified before that date are counted.
+    static func size(_ path: String, olderThan: Date? = nil) -> (bytes: Int64, readable: Bool) {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return (0, true) }
+        if (st.st_mode & S_IFMT) != S_IFDIR {
+            if let olderThan, Walker.date(st.st_mtimespec) >= olderThan { return (0, true) }
+            return (Int64(st.st_blocks) * 512, true)
+        }
+        let fd = open(path, openFlags)
+        guard fd >= 0 else { return (0, false) }
+        defer { close(fd) }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { buffer.deallocate() }
+        let cutoff = olderThan.map { Int($0.timeIntervalSince1970) }
+        var seen = Set<UInt64>()
+
+        func walk(_ fd: Int32) -> (Int64, Bool) {
+            var total: Int64 = 0
+            var subdirs: [String] = []
+            let ok = BulkDir.forEach(fd: fd, buffer: buffer) { e in
+                if e.isDir { subdirs.append(e.string); return }
+                if let cutoff, e.mtime.tv_sec >= cutoff { return }
+                if e.linkCount > 1, !seen.insert(e.fileID).inserted { return }
+                total += e.allocated
+            }
+            for name in subdirs {
+                let c = openat(fd, name, openFlags)
+                guard c >= 0 else { continue }
+                total += walk(c).0
+                close(c)
+            }
+            return (total, ok)
+        }
+        let (total, ok) = walk(fd)
+        return (total, ok)
+    }
 }
+
+enum Walker {
+    @inline(__always) static func date(_ ts: timespec) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(ts.tv_sec) + TimeInterval(ts.tv_nsec) / 1e9)
+    }
+}
+
+// MARK: - Scan state shared between threads
 
 final class ScanProgress: @unchecked Sendable {
     private let lock = NSLock()
@@ -30,299 +172,438 @@ final class CancelFlag: @unchecked Sendable {
     func cancel() { lock.lock(); flag = true; lock.unlock() }
 }
 
-/// Walks one folder tree with `fts` (the same API `du` uses): one `stat` per entry,
-/// never follows symlinks, never crosses onto another volume.
-enum Walker {
-    static let bigFileThreshold: Int64 = 50 * 1024 * 1024
-
-    /// Never descended into: cloud-provider mounts (listing them can hit the network) and
-    /// system mount points.
-    static let skippedPaths: Set<String> = [
-        NSHomeDirectory() + "/Library/CloudStorage",
-        "/Volumes", "/System/Volumes", "/dev", "/private/var/vm",
-    ]
-    private static let skippedNames: Set<String> = Set(skippedPaths.map { ($0 as NSString).lastPathComponent })
-
-    @inline(__always) static func date(_ ts: timespec) -> Date {
-        Date(timeIntervalSince1970: TimeInterval(ts.tv_sec) + TimeInterval(ts.tv_nsec) / 1e9)
-    }
-
-    @inline(__always) private static func entryName(_ ent: UnsafeMutablePointer<FTSENT>) -> String {
-        let e = ent.pointee
-        guard let p = e.fts_path else { return "" }
-        let len = Int(e.fts_namelen)
-        let start = UnsafeRawPointer(p).advanced(by: Int(e.fts_pathlen) - len)
-            .assumingMemoryBound(to: UInt8.self)
-        return String(decoding: UnsafeBufferPointer(start: start, count: len), as: UTF8.self)
-    }
-
-    static func walk(path: String, inArtifact: Bool, progress: ScanProgress?, cancel: CancelFlag?) -> WalkOutput {
-        let root = DirNode(name: (path as NSString).lastPathComponent, parent: nil)
-        var out = WalkOutput(node: root)
-        guard let cpath = strdup(path) else { return out }
-        defer { free(cpath) }
-        var argv: [UnsafeMutablePointer<CChar>?] = [cpath, nil]
-        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil) else {
-            root.unreadable = true
-            out.unreadable = 1
-            return out
-        }
-        defer { fts_close(fts) }
-
-        var stack: [DirNode] = []
-        stack.reserveCapacity(64)
-        var artifactDepth = inArtifact ? 1 : 0
-        var seenHardLinks = Set<UInt64>()
-        var pendingFiles = 0
-        var pendingBytes: Int64 = 0
-        var tick = 0
-
-        while let ent = fts_read(fts) {
-            tick &+= 1
-            if tick & 2047 == 0 {
-                progress?.add(files: pendingFiles, bytes: pendingBytes)
-                pendingFiles = 0
-                pendingBytes = 0
-                if cancel?.isCancelled == true { break }
-            }
-            let level = Int(ent.pointee.fts_level)
-            let info = Int32(ent.pointee.fts_info)
-
-            switch info {
-            case FTS_D:
-                let node: DirNode
-                if level == 0 {
-                    node = root
-                } else {
-                    guard let parent = stack.last else { continue }
-                    let name = entryName(ent)
-                    node = DirNode(name: name, parent: parent)
-                    parent.children.append(node)
-                    out.dirs.append(node)
-                    if skippedNames.contains(name), skippedPaths.contains(String(cString: ent.pointee.fts_path)) {
-                        node.skipped = true
-                        fts_set(fts, ent, FTS_SKIP)
-                    } else if artifactDepth == 0,
-                              let kind = ArtifactKind.detect(name: name, path: { String(cString: ent.pointee.fts_path) }) {
-                        node.artifact = kind
-                        out.artifacts.append(node)
-                    }
-                }
-                if let st = ent.pointee.fts_statp {
-                    node.size += Int64(st.pointee.st_blocks) * 512
-                    node.mtime = date(st.pointee.st_mtimespec)
-                }
-                if level > 0, node.artifact != nil { artifactDepth += 1 }
-                stack.append(node)
-
-            case FTS_DP, FTS_DNR, FTS_ERR:
-                // Only directories on top of the stack end here; FTS_ERR for a plain file is ignored.
-                guard stack.count == level + 1, let node = stack.popLast() else { continue }
-                if info != FTS_DP {
-                    node.unreadable = true
-                    out.unreadable += 1
-                }
-                if level > 0, node.artifact != nil { artifactDepth -= 1 }
-                if let parent = stack.last {
-                    parent.size += node.size
-                    parent.fileCount += node.fileCount
-                }
-
-            case FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
-                guard let parent = stack.last, let st = ent.pointee.fts_statp else { continue }
-                if st.pointee.st_nlink > 1, !seenHardLinks.insert(UInt64(st.pointee.st_ino)).inserted { continue }
-                let bytes = Int64(st.pointee.st_blocks) * 512
-                parent.size += bytes
-                parent.fileCount += 1
-                pendingFiles += 1
-                pendingBytes += bytes
-                if bytes >= bigFileThreshold {
-                    let f = FileItem(name: entryName(ent), size: bytes, mtime: date(st.pointee.st_mtimespec), parent: parent)
-                    parent.files.append(f)
-                    out.files.append(f)
-                }
-
-            default:
-                continue
-            }
-        }
-        progress?.add(files: pendingFiles, bytes: pendingBytes)
-        // Stopped early: fold what was counted so totals stay consistent.
-        while stack.count > 1 {
-            let n = stack.removeLast()
-            if let p = stack.last { p.size += n.size; p.fileCount += n.fileCount }
-        }
-        return out
-    }
-
-    /// Total size of a folder without building a tree. `readable` is false when macOS
-    /// privacy protection blocks the folder itself. With `olderThan`, only files last
-    /// modified before that date are counted.
-    static func quickSize(_ path: String, olderThan: Date? = nil) -> (bytes: Int64, readable: Bool) {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return (0, true) }
-        guard let cpath = strdup(path) else { return (0, true) }
-        defer { free(cpath) }
-        var argv: [UnsafeMutablePointer<CChar>?] = [cpath, nil]
-        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil) else { return (0, false) }
-        defer { fts_close(fts) }
-        var total: Int64 = 0
-        var readable = true
-        while let ent = fts_read(fts) {
-            switch Int32(ent.pointee.fts_info) {
-            case FTS_D, FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
-                guard let s = ent.pointee.fts_statp else { continue }
-                if let olderThan {
-                    guard Int32(ent.pointee.fts_info) == FTS_F,
-                          date(s.pointee.st_mtimespec) < olderThan else { continue }
-                }
-                total += Int64(s.pointee.st_blocks) * 512
-            case FTS_DNR:
-                if ent.pointee.fts_level == 0 { readable = false }
-            default:
-                break
-            }
-        }
-        return (total, readable)
+/// Files with several hard links are counted once per scan (pnpm and uv hard-link a lot).
+private final class HardLinkSet: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen = Set<UInt64>()
+    func insert(_ id: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return seen.insert(id).inserted
     }
 }
 
-struct ScanJob {
-    let placeholder: DirNode
-    let path: String
-    let inArtifact: Bool
+struct ScanOptions {
+    /// Folder levels below the scan folder that get their own entries; nil = no limit.
+    /// Folders at the limit are measured (or not, see `measureBeyondLimit`) but not listed.
+    var depthLimit: Int?
+    var measureBeyondLimit = true
+    var bigFileThreshold: Int64 = 50 * 1024 * 1024
+    var threads = 4
+    var qos: QualityOfService = .utility
+    /// Never opened: cloud mounts and system mount points.
+    var skipPaths: Set<String> = []
+    /// Never opened, and reported: folders macOS would ask permission for.
+    var protectedPaths: Set<String> = []
+    /// Every subfolder of these is protected (other apps' data containers).
+    var protectedParents: Set<String> = []
 }
 
-/// Splits a scan into independent subtree jobs and runs them on a small, low-priority pool,
-/// so a scan never saturates the machine.
+/// What one scan job found. Applied to the visible tree on the main thread.
+final class ScanResult: @unchecked Sendable {
+    let target: DirNode
+    /// Index jobs: a private folder whose children and files move into `target`.
+    var graft: DirNode?
+    /// Added to `target` and every folder above it.
+    var bytes: Int64 = 0
+    var files = 0
+    var targetUnreadable = false
+    /// Folders new jobs were started for, one entry per job.
+    var opens: [DirNode] = []
+    var dirs: [DirNode] = []
+    var artifacts: [DirNode] = []
+    var bigFiles: [FileItem] = []
+    /// Big files found beyond the depth limit; added to their parent's `files` on the main thread.
+    var looseFiles: [FileItem] = []
+    var unreadable = 0
+    var protectedCount = 0
+
+    init(target: DirNode) { self.target = target }
+}
+
+/// Scans a folder tree on a thread pool. Work is split dynamically: whenever a thread is idle,
+/// the busy ones hand it a subfolder, so one huge folder doesn't end up on a single thread.
 final class Scanner: @unchecked Sendable {
-    static let maxThreads = 4
+    enum Mode { case index, size }
 
+    struct Job {
+        let target: DirNode
+        let path: String
+        let depth: Int
+        let mode: Mode
+        let inArtifact: Bool
+        /// Size jobs: path of the folder below `target`.
+        let sub: String?
+    }
+
+    let options: ScanOptions
     let progress = ScanProgress()
     let cancelFlag = CancelFlag()
-    private let queue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "MacFreeUp.scan"
-        q.maxConcurrentOperationCount = Scanner.maxThreads
-        q.qualityOfService = .utility
-        return q
-    }()
+    private let queue = OperationQueue()
+    private let lock = NSLock()
+    private var queued = 0
+    private var outstanding = 0
+    private var results: [ScanResult] = []
+    private var onFinish: (() -> Void)?
+    private let links = HardLinkSet()
+    private var rootDev: Int32 = 0
 
-    /// Reads the top two levels directly (cheap) and returns one job per folder below that.
-    func skeleton(rootPath: String) -> (WalkOutput, [ScanJob]) {
-        let root = DirNode(name: rootPath, parent: nil)
-        var out = WalkOutput(node: root)
-        var jobs: [ScanJob] = []
-        var st = stat()
-        guard lstat(rootPath, &st) == 0 else {
-            root.unreadable = true
-            out.unreadable = 1
-            return (out, jobs)
-        }
-        root.size = Int64(st.st_blocks) * 512
-        root.mtime = Walker.date(st.st_mtimespec)
-        expand(root, path: rootPath, depth: 0, inArtifact: false, dev: st.st_dev, out: &out, jobs: &jobs)
-        totalize(root)
-        return (out, jobs)
+    init(options: ScanOptions) {
+        self.options = options
+        queue.name = "MacFreeUp.scan"
+        queue.maxConcurrentOperationCount = options.threads
+        queue.qualityOfService = options.qos
+        Scanner.raiseFileLimit()
     }
 
-    private func expand(_ node: DirNode, path: String, depth: Int, inArtifact: Bool, dev: dev_t,
-                        out: inout WalkOutput, jobs: inout [ScanJob]) {
-        let names: [String]
-        do { names = try FileManager.default.contentsOfDirectory(atPath: path) } catch {
-            node.unreadable = true
-            out.unreadable += 1
-            return
+    /// Starts scanning `path` into `target`, which must be in the visible tree (or be the new root).
+    /// `onFinish` runs on a pool thread once every job is done.
+    func start(target: DirNode, path: String, onFinish: @escaping () -> Void) {
+        self.onFinish = onFinish
+        var st = stat()
+        if lstat(path, &st) == 0 { rootDev = st.st_dev }
+        spawn(Job(target: target, path: path, depth: 0, mode: .index, inArtifact: target.artifact != nil, sub: nil))
+    }
+
+    /// Results finished since the last call, in the order they were produced.
+    func drain() -> [ScanResult] {
+        lock.lock(); defer { lock.unlock() }
+        let r = results
+        results.removeAll(keepingCapacity: true)
+        return r
+    }
+
+    func cancel() { cancelFlag.cancel() }
+
+    fileprivate var wantsWork: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return queued < options.threads
+    }
+
+    fileprivate func spawn(_ job: Job) {
+        lock.lock(); queued += 1; outstanding += 1; lock.unlock()
+        queue.addOperation { [self] in run(job) }
+    }
+
+    private func run(_ job: Job) {
+        lock.lock(); queued -= 1; lock.unlock()
+        let r = ScanResult(target: job.target)
+        if !cancelFlag.isCancelled {
+            let fd = open(job.path, BulkDir.openFlags)
+            if fd < 0 {
+                r.targetUnreadable = true
+                r.unreadable += 1
+            } else {
+                let w = Walk(scanner: self, result: r, rootDev: rootDev)
+                switch job.mode {
+                case .index:
+                    let g = DirNode(name: "", parent: nil)
+                    if !w.index(fd: fd, path: job.path, node: g, depth: job.depth, inArtifact: job.inArtifact) {
+                        r.targetUnreadable = true
+                    }
+                    r.graft = g
+                    r.bytes = g.size
+                    r.files = g.fileCount
+                case .size:
+                    let t = w.size(fd: fd, path: job.path, owner: job.target, sub: job.sub, inArtifact: job.inArtifact)
+                    r.bytes = t.bytes
+                    r.files = t.files
+                }
+                close(fd)
+                w.finish()
+            }
         }
-        var files = 0
-        var bytes: Int64 = 0
-        for name in names {
-            let p = path.hasSuffix("/") ? path + name : path + "/" + name
-            var st = stat()
-            guard lstat(p, &st) == 0 else { continue }
-            let blocks = Int64(st.st_blocks) * 512
-            if (st.st_mode & S_IFMT) == S_IFDIR {
-                let child = DirNode(name: name, parent: node)
-                child.size = blocks
-                child.mtime = Walker.date(st.st_mtimespec)
-                node.children.append(child)
-                out.dirs.append(child)
-                if st.st_dev != dev || Walker.skippedPaths.contains(p) {
-                    child.skipped = true
+        lock.lock()
+        results.append(r)
+        outstanding -= 1
+        let done = outstanding == 0
+        lock.unlock()
+        if done { onFinish?() }
+    }
+
+    /// Total size of a folder, measured on several threads (used for the clean targets, some of
+    /// which, like Bazel's output base, hold millions of files). `readable` is false when macOS
+    /// privacy protection blocks the folder itself.
+    static func measure(_ path: String, threads: Int = 4) -> (bytes: Int64, readable: Bool) {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return (0, true) }
+        if (st.st_mode & S_IFMT) != S_IFDIR { return (Int64(st.st_blocks) * 512, true) }
+        var o = ScanOptions()
+        o.depthLimit = 1
+        o.threads = threads
+        o.qos = .utility
+        o.bigFileThreshold = .max
+        o.skipPaths = Privacy.skipPaths
+        let scanner = Scanner(options: o)
+        let root = DirNode(name: path, parent: nil)
+        root.attached = true
+        root.pendingJobs = 1
+        let done = DispatchSemaphore(value: 0)
+        scanner.start(target: root, path: path) { done.signal() }
+        done.wait()
+        let tree = TreeAssembler()
+        scanner.drain().forEach(tree.apply)
+        return (root.size, !root.unreadable)
+    }
+
+    fileprivate func isHardLinkNew(_ id: UInt64) -> Bool { links.insert(id) }
+
+    private static let raiseOnce: Void = {
+        var lim = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &lim) == 0, lim.rlim_cur < 8192 {
+            lim.rlim_cur = min(8192, lim.rlim_max)
+            setrlimit(RLIMIT_NOFILE, &lim)
+        }
+    }()
+    private static func raiseFileLimit() { _ = raiseOnce }
+}
+
+/// One job's walk. Builds private nodes only; never touches folders in the visible tree.
+private final class Walk {
+    let scanner: Scanner
+    let options: ScanOptions
+    let result: ScanResult
+    let rootDev: Int32
+    let buffer = UnsafeMutableRawPointer.allocate(byteCount: BulkDir.bufferSize, alignment: 16)
+    var pendingFiles = 0
+    var pendingBytes: Int64 = 0
+    var dirsSinceCheck = 0
+    var cancelled = false
+
+    init(scanner: Scanner, result: ScanResult, rootDev: Int32) {
+        self.scanner = scanner
+        self.options = scanner.options
+        self.result = result
+        self.rootDev = rootDev
+    }
+
+    deinit { buffer.deallocate() }
+
+    func finish() {
+        scanner.progress.add(files: pendingFiles, bytes: pendingBytes)
+        pendingFiles = 0
+        pendingBytes = 0
+    }
+
+    /// Checks for cancellation and reports progress every few folders.
+    private func checkpoint() -> Bool {
+        dirsSinceCheck += 1
+        if dirsSinceCheck >= 64 || pendingFiles > 4096 {
+            dirsSinceCheck = 0
+            finish()
+            cancelled = scanner.cancelFlag.isCancelled
+        }
+        return !cancelled
+    }
+
+    @inline(__always) private func count(_ e: BulkDir.Entry) -> Bool {
+        if e.linkCount > 1, !scanner.isHardLinkNew(e.fileID) { return false }
+        pendingFiles += 1
+        pendingBytes += e.allocated
+        return true
+    }
+
+    private func isProtected(_ path: String, parent: String) -> Bool {
+        options.protectedParents.contains(parent) || options.protectedPaths.contains(path)
+    }
+
+    @inline(__always) private func join(_ a: String, _ b: String) -> String {
+        a.hasSuffix("/") ? a + b : a + "/" + b
+    }
+
+    private struct Sub {
+        let name: String
+        let mtime: timespec
+        let dev: Int32
+    }
+
+    /// Lists `fd` into `node`, creating a node per subfolder down to the depth limit.
+    func index(fd: Int32, path: String, node: DirNode, depth: Int, inArtifact: Bool) -> Bool {
+        guard checkpoint() else { return true }
+        var subs: [Sub] = []
+        let threshold = options.bigFileThreshold
+        let ok = BulkDir.forEach(fd: fd, buffer: buffer) { e in
+            if e.isDir { subs.append(Sub(name: e.string, mtime: e.mtime, dev: e.dev)); return }
+            guard count(e) else { return }
+            node.size += e.allocated
+            node.fileCount += 1
+            if e.allocated >= threshold {
+                let f = FileItem(name: e.string, size: e.allocated, mtime: Walker.date(e.mtime), parent: node)
+                node.files.append(f)
+                result.bigFiles.append(f)
+            }
+        }
+        if !ok {
+            node.unreadable = true
+            result.unreadable += 1
+        }
+        let childDepth = depth + 1
+        let truncated = options.depthLimit.map { childDepth >= $0 } ?? false
+        for s in subs {
+            let childPath = join(path, s.name)
+            let child = DirNode(name: s.name, parent: node)
+            child.mtime = Walker.date(s.mtime)
+            node.children.append(child)
+            result.dirs.append(child)
+            if s.dev != rootDev || options.skipPaths.contains(childPath) {
+                child.skipped = true
+                continue
+            }
+            if isProtected(childPath, parent: path) {
+                child.isProtected = true
+                result.protectedCount += 1
+                continue
+            }
+            var art = inArtifact
+            if !art, let kind = ArtifactKind.detect(name: s.name, exists: { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 }) {
+                child.artifact = kind
+                result.artifacts.append(child)
+                art = true
+            }
+            if truncated {
+                child.truncated = true
+                if !options.measureBeyondLimit {
+                    child.unmeasured = true
                     continue
                 }
-                var art = inArtifact
-                if !inArtifact, let kind = ArtifactKind.detect(name: name, path: { p }) {
-                    child.artifact = kind
-                    out.artifacts.append(child)
-                    art = true
-                }
-                if depth < 1 {
-                    expand(child, path: p, depth: depth + 1, inArtifact: art, dev: dev, out: &out, jobs: &jobs)
-                } else {
-                    child.pending = true
-                    jobs.append(ScanJob(placeholder: child, path: p, inArtifact: art))
-                }
+            }
+            if !cancelled, scanner.wantsWork {
+                scanner.spawn(.init(target: child, path: childPath, depth: childDepth,
+                                    mode: truncated ? .size : .index, inArtifact: art, sub: nil))
+                result.opens.append(child)
+                continue
+            }
+            let cfd = openat(fd, s.name, BulkDir.openFlags)
+            guard cfd >= 0 else {
+                child.unreadable = true
+                result.unreadable += 1
+                continue
+            }
+            if truncated {
+                let t = size(fd: cfd, path: childPath, owner: child, sub: nil, inArtifact: art)
+                child.size += t.bytes
+                child.fileCount += t.files
             } else {
-                node.size += blocks
-                node.fileCount += 1
-                files += 1
-                bytes += blocks
-                if blocks >= Walker.bigFileThreshold {
-                    let f = FileItem(name: name, size: blocks, mtime: Walker.date(st.st_mtimespec), parent: node)
-                    node.files.append(f)
-                    out.files.append(f)
-                }
+                _ = index(fd: cfd, path: childPath, node: child, depth: childDepth, inArtifact: art)
+            }
+            close(cfd)
+            node.size += child.size
+            node.fileCount += child.fileCount
+        }
+        return ok
+    }
+
+    /// Adds up `fd` without creating nodes. Big files and build folders found on the way are
+    /// still reported, attached to `owner`.
+    func size(fd: Int32, path: String, owner: DirNode, sub: String?, inArtifact: Bool) -> (bytes: Int64, files: Int) {
+        guard checkpoint() else { return (0, 0) }
+        var bytes: Int64 = 0
+        var files = 0
+        var subs: [Sub] = []
+        let threshold = options.bigFileThreshold
+        let ok = BulkDir.forEach(fd: fd, buffer: buffer) { e in
+            if e.isDir { subs.append(Sub(name: e.string, mtime: e.mtime, dev: e.dev)); return }
+            guard count(e) else { return }
+            bytes += e.allocated
+            files += 1
+            if e.allocated >= threshold {
+                let f = FileItem(name: e.string, size: e.allocated, mtime: Walker.date(e.mtime), parent: owner, subdir: sub)
+                result.bigFiles.append(f)
+                result.looseFiles.append(f)
             }
         }
-        progress.add(files: files, bytes: bytes)
-    }
-
-    private func totalize(_ n: DirNode) {
-        for c in n.children {
-            totalize(c)
-            n.size += c.size
-            n.fileCount += c.fileCount
-        }
-    }
-
-    func run(jobs: [ScanJob],
-             onResult: @escaping (ScanJob, WalkOutput) -> Void,
-             onFinish: @escaping () -> Void) {
-        for job in jobs {
-            queue.addOperation { [cancelFlag, progress] in
-                if cancelFlag.isCancelled { return }
-                let r = Walker.walk(path: job.path, inArtifact: job.inArtifact, progress: progress, cancel: cancelFlag)
-                onResult(job, r)
+        if !ok { result.unreadable += 1 }
+        for s in subs {
+            let childPath = join(path, s.name)
+            if s.dev != rootDev || options.skipPaths.contains(childPath) { continue }
+            if isProtected(childPath, parent: path) {
+                result.protectedCount += 1
+                continue
             }
+            let childSub = sub.map { $0 + "/" + s.name } ?? s.name
+            if !inArtifact, let kind = ArtifactKind.detect(name: s.name, exists: { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 }) {
+                // Below the depth limit a build folder gets a node of its own outside the tree;
+                // jobs started inside it add to it and, through `owner`, to the tree.
+                let a = DirNode(name: s.name, parent: nil)
+                a.fixedPath = childPath
+                a.owner = owner
+                a.artifact = kind
+                a.mtime = Walker.date(s.mtime)
+                result.artifacts.append(a)
+                result.dirs.append(a)
+                let cfd = openat(fd, s.name, BulkDir.openFlags)
+                guard cfd >= 0 else { a.unreadable = true; result.unreadable += 1; continue }
+                let t = size(fd: cfd, path: childPath, owner: a, sub: nil, inArtifact: true)
+                close(cfd)
+                a.size += t.bytes
+                a.fileCount += t.files
+                bytes += t.bytes
+                files += t.files
+                continue
+            }
+            if !cancelled, scanner.wantsWork {
+                scanner.spawn(.init(target: owner, path: childPath, depth: 0, mode: .size, inArtifact: inArtifact, sub: childSub))
+                result.opens.append(owner)
+                continue
+            }
+            let cfd = openat(fd, s.name, BulkDir.openFlags)
+            guard cfd >= 0 else { result.unreadable += 1; continue }
+            let t = size(fd: cfd, path: childPath, owner: owner, sub: childSub, inArtifact: inArtifact)
+            close(cfd)
+            bytes += t.bytes
+            files += t.files
         }
-        queue.addBarrierBlock { onFinish() }
+        return (bytes, files)
     }
+}
 
-    func cancel() {
-        cancelFlag.cancel()
-        queue.cancelAllOperations()
-    }
+// MARK: - Applying results on the main thread
 
-    /// Moves a finished subtree into its placeholder and updates the totals above it.
-    /// Must run on the thread that owns the visible tree (the main thread in the app).
-    static func graft(_ ph: DirNode, _ r: WalkOutput) {
-        let src = r.node
-        let dSize = src.size - ph.size
-        let dCount = src.fileCount - ph.fileCount
-        ph.children = src.children
-        for c in ph.children { c.parent = ph }
-        ph.files = src.files
-        for f in ph.files { f.parent = ph }
-        ph.size = src.size
-        ph.fileCount = src.fileCount
-        ph.unreadable = src.unreadable
-        ph.pending = false
-        var a = ph.parent
-        while let n = a {
-            n.size += dSize
-            n.fileCount += dCount
-            a = n.parent
+/// Puts scan results into the visible tree. Main thread only.
+///
+/// A job can finish before the job that created its folder has been applied; such results wait
+/// until their folder is attached.
+final class TreeAssembler {
+    private var waiting: [ObjectIdentifier: [ScanResult]] = [:]
+    var dirs: [DirNode] = []
+    var artifacts: [DirNode] = []
+    var bigFiles: [FileItem] = []
+    var unreadable = 0
+    var protectedCount = 0
+
+    func apply(_ r: ScanResult) {
+        let t = r.target
+        guard t.attached else {
+            waiting[ObjectIdentifier(t), default: []].append(r)
+            return
+        }
+        if !t.isGone {
+            if let g = r.graft {
+                for c in g.children { c.parent = t }
+                for f in g.files { f.parent = t }
+                t.children += g.children
+                t.files += g.files
+            }
+            for f in r.looseFiles { f.parent?.files.append(f) }
+            if r.targetUnreadable { t.unreadable = true }
+            var n: DirNode? = t
+            while let x = n {
+                x.size += r.bytes
+                x.fileCount += r.files
+                n = x.container
+            }
+            dirs += r.dirs
+            artifacts += r.artifacts
+            bigFiles += r.bigFiles
+            unreadable += r.unreadable
+            protectedCount += r.protectedCount
+        }
+        t.pendingJobs -= 1
+        for n in r.opens {
+            n.pendingJobs += 1
+            n.attached = true
+        }
+        for n in r.opens {
+            if let w = waiting.removeValue(forKey: ObjectIdentifier(n)) { w.forEach(apply) }
         }
     }
 }

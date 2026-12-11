@@ -5,39 +5,49 @@ SwiftUI, no dependencies, ~1 MB, Apple Silicon only (macOS 14+).
 
 ## Pages
 
-- **Overview**: free space at a glance, plus one-click **Quick clean** cards for caches that tools
-  recreate on their own (Bazel, uv/pip, npm/Yarn/pnpm/Bun, Cargo, Homebrew, Go, Xcode DerivedData,
-  Playwright browsers, browser caches, app-updater leftovers, logs, Trash), Claude's Cowork VM image,
-  and Claude Code / Codex conversation logs older than 30 days. Each card shows its size and asks for
-  confirmation, listing exactly which folders it touches. Cards whose app must be closed first
-  (Claude, Xcode, browsers) stay disabled while that app runs. Read-only build trees (Bazel) are
-  made writable before deletion.
-- **Explorer**: folders sorted by size with proportional bars. Double-click to go in, ⌘↑ to go up,
-  right-click to show in Finder, copy the path or move to the Trash.
-- **Build Artifacts**: every rebuildable folder found in the scan (Rust `target/` next to a
-  `Cargo.toml`, `node_modules`, Python venvs, `.next`, Swift `.build`, Xcode `DerivedData`) with
-  last-activity date and an "Unused for 7/30/90+ days" filter. Deleted permanently after confirmation.
-- **Large Files**: every file of 50 MB or more, sortable, movable to the Trash.
+- **Overview**: free space, how much can be freed, and a disk bar split by category. Below it, one
+  card per category with every cache found on this Mac (tools that aren't installed are hidden):
+  - **Developer tools** (~45 known locations): Xcode, SwiftPM, CocoaPods, Docker (through the
+    `docker` CLI), Bazel, Homebrew, npm, Yarn, pnpm, Bun, Deno, Playwright, Puppeteer, Cypress, uv,
+    pip, Poetry, conda, pre-commit, Cargo, rustup, sccache, ccache, Go, Gradle, Maven, sbt,
+    Android Studio, JetBrains, VS Code, Composer, NuGet, Dart, Hex, Lean, Terraform, Vagrant and more.
+  - **AI tools**: Claude app caches and Cowork VM, Claude Code and Codex caches and old sessions,
+    ChatGPT, Cursor, Windsurf, Antigravity, Copilot, Gemini CLI, Hugging Face, PyTorch, Ollama, LM Studio.
+  - **System & apps**: Trash, logs, update leftovers, browser, Spotify, Slack and Teams caches.
 
-The search field filters everything the scan found (folders, and files of 50 MB or more), largest first.
+  Every row has a **Clear** button; each card has **Clean All**, and the header has **Clean Safe
+  Caches**. Bulk actions skip anything with a warning sign (Trash, old sessions, models, Docker
+  volumes). After clearing, the item is measured again and its folders in the scan are rescanned.
+  Click a row for details and paths. Sizes from the last launch show instantly while they update.
+- **Explorer**: folders sorted by size. Double-click to go in, ⌘↑ to go up, hover a row to move it to
+  the Trash (with Undo), right-click for Finder, copy path or rescan.
+- **Build Artifacts**: rebuildable folders found by the scan (node_modules, Rust/Maven `target`,
+  venvs, Gradle `build`, Pods, `.next`, Swift `.build`, DerivedData, …), also below the depth limit.
+- **Large Files**: every file above the size threshold, also below the depth limit.
 
-## Gentle by design
+## Fast scans
 
-- Nothing scans on launch: only the Quick clean folders are measured.
-- A scan runs only when you click **Scan**, on the folder you choose (⌘R = home, ⌘O = choose).
-- Scans use `fts` (what `du` uses) on 4 threads at `utility` priority, never cross onto other volumes,
-  never follow symlinks and never open cloud-storage mounts, so nothing gets downloaded.
-- Results stream in while scanning, and you can stop at any time.
+- Directories are read with `getattrlistbulk`, which returns many entries per system call, on all
+  cores (or 3 threads in Gentle mode). Work is split dynamically, so one huge folder doesn't end up
+  on a single thread. `~/GitHub` (660k files, 100 GB) scans in about 3 seconds.
+- **Folder depth** (Settings, ⌘, or the Scan menu): folders are listed one by one only that many
+  levels below the scanned folder; deeper ones are just added up, without building a tree. Turn off
+  "Measure folders below the depth limit" to skip them entirely, which is the fastest option.
+  Double-click a folder at the limit to list it.
+- Never crosses onto other volumes, never follows symlinks, never opens cloud-storage mounts.
 
-For scale: `~/GitHub` (660k files, 100 GB) scans in about 6 seconds.
+## No permission prompts
+
+By default the scan skips the folders macOS asks about (Desktop, Documents, Downloads, iCloud Drive,
+other apps' containers) and says how many it skipped. Grant **Full Disk Access** once to include
+everything without any prompts, or choose "Ask Each Time". `make-app.sh` signs the app with your
+Apple Development certificate if you have one, so macOS remembers these permissions across rebuilds.
 
 ## Safety
 
-- Personal files only ever go to the **Trash** (undo from Finder). The app reminds you to empty it.
-- Permanent deletion is only offered for caches and build artifacts, and always asks first.
-- Folders macOS keeps private (Desktop, Documents, Trash, some app containers) show a lock icon. Use
-  **Grant Full Disk Access…** to include them. Because the app is ad-hoc signed, rebuilding it can
-  make macOS forget that permission; re-grant it after an update.
+- Personal files only ever go to the **Trash**, with Undo.
+- Permanent deletion is only offered for caches and build artifacts, and always asks first, listing
+  exactly what is deleted. Items whose app must be closed first stay disabled while it runs.
 
 ## Build & install
 
@@ -45,7 +55,8 @@ For scale: `~/GitHub` (660k files, 100 GB) scans in about 6 seconds.
 ./make-app.sh --install   # builds build/MacFreeUp.app and copies it to ~/Applications
 ```
 
-Requires the Xcode command-line tools (Swift 5.10+). The icon is drawn in code by
+Requires the Xcode command-line tools (Swift 5.10+). `MacFreeUp --benchmark <folder> [--depth N]`
+and `MacFreeUp --list-targets` run a scan or measure the caches from the terminal. The icon is drawn in code by
 `scripts/make-icon.swift`; run `scripts/make-icon.sh` to regenerate `Resources/AppIcon.icns`.
 
 Headless check without UI:

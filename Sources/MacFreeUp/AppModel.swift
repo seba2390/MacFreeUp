@@ -10,7 +10,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     var id: Self { self }
     var symbol: String {
         switch self {
-        case .overview: "internaldrive"
+        case .overview: "gauge.with.dots.needle.67percent"
         case .explorer: "folder"
         case .artifacts: "hammer"
         case .largeFiles: "doc.on.doc"
@@ -19,6 +19,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 }
 
 struct VolumeInfo {
+    let name: String
     let total: Int64
     let available: Int64
     var used: Int64 { total - available }
@@ -26,17 +27,24 @@ struct VolumeInfo {
 
     static func read() -> VolumeInfo? {
         let url = URL(fileURLWithPath: NSHomeDirectory())
-        guard let v = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey,
+        guard let v = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeLocalizedNameKey,
                                                         .volumeAvailableCapacityForImportantUsageKey]),
               let total = v.volumeTotalCapacity,
               let avail = v.volumeAvailableCapacityForImportantUsage else { return nil }
-        return VolumeInfo(total: Int64(total), available: avail)
+        return VolumeInfo(name: v.volumeLocalizedName ?? "Macintosh HD", total: Int64(total), available: avail)
     }
 }
 
-/// All app state. Mutated on the main thread only; scan workers hand results over via the main queue.
+struct ToastMessage: Equatable {
+    let id = UUID()
+    let text: String
+    var canUndo = false
+}
+
+/// All app state. Mutated on the main thread only; scan workers hand results over through `Scanner.drain()`.
 @Observable
 final class AppModel {
+    let settings = AppSettings()
     var section: SidebarSection? = .overview
     var scanRoot: String = NSHomeDirectory()
     var root: DirNode?
@@ -44,40 +52,46 @@ final class AppModel {
     var isScanning = false
     var progressFiles = 0
     var progressBytes: Int64 = 0
+    var scanElapsed: Double = 0
     var lastScanSeconds: Double?
     /// Bumped whenever the tree changes; views read it so they redraw.
     var revision = 0
     var unreadableCount = 0
+    var protectedCount = 0
     var artifacts: [DirNode] = []
     var bigFiles: [FileItem] = []
-    var targets: [CleanTarget] = CleanTarget.defaults()
+    var targets: [CleanTarget] = []
     var busyTargets: Set<String> = []
+    var measuringTargets: Set<String> = []
     var isDeleting = false
     var volume = VolumeInfo.read()
+    var hasFullDiskAccess = Privacy.hasFullDiskAccess()
     /// Bumped when apps launch or quit, so "quit X first" states refresh.
     var runningAppsRevision = 0
     var searchText = ""
     var searchHits: [SearchHit] = []
-    var message: String?
+    var toast: ToastMessage?
+    /// Folders being rescanned on their own (after a clean, or on request).
+    var refreshingPaths: Set<String> = []
 
-    // Buffers filled while scanning and published a few times per second.
-    @ObservationIgnored private var allDirs: [DirNode] = []
-    @ObservationIgnored private var artifactBuf: [DirNode] = []
-    @ObservationIgnored private var fileBuf: [FileItem] = []
-    @ObservationIgnored private var unreadableBuf = 0
+    @ObservationIgnored private var assembler = TreeAssembler()
     @ObservationIgnored private var scanner: Scanner?
-    @ObservationIgnored private var dirty = false
+    @ObservationIgnored private var refreshers: [(scanner: Scanner, node: DirNode)] = []
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var scanStart = Date()
     @ObservationIgnored private var searchGeneration = 0
+    @ObservationIgnored private var lastTrash: [(original: String, trashed: URL)] = []
+    @ObservationIgnored private var observedSessionAge: Int
     @ObservationIgnored private let measureQueue: OperationQueue = {
         let q = OperationQueue()
-        q.maxConcurrentOperationCount = 3
+        q.maxConcurrentOperationCount = 6
         q.qualityOfService = .utility
         return q
     }()
 
     init() {
+        observedSessionAge = settings.sessionAgeDays
+        loadTargets()
         measureTargets()
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
@@ -85,6 +99,8 @@ final class AppModel {
                 self?.runningAppsRevision &+= 1
             }
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
+                                               queue: .main) { [weak self] _ in self?.appBecameActive() }
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--scan"), i + 1 < args.count {
             let path = (args[i + 1] as NSString).expandingTildeInPath
@@ -92,51 +108,52 @@ final class AppModel {
         }
     }
 
+    private func appBecameActive() {
+        let fda = Privacy.hasFullDiskAccess()
+        if fda != hasFullDiskAccess {
+            hasFullDiskAccess = fda
+            measureTargets(ids: Set(targets.filter(\.blocked).map(\.id)))
+        }
+        volume = .read()
+    }
+
     // MARK: Scanning
 
     func startScan(path: String? = nil) {
         if let path { scanRoot = path }
         scanner?.cancel()
-        let scanner = Scanner()
-        self.scanner = scanner
+        for r in refreshers { r.scanner.cancel() }
+        refreshers = []
+        refreshingPaths = []
+        hasFullDiskAccess = Privacy.hasFullDiskAccess()
+
         let rootPath = scanRoot
+        let root = DirNode(name: rootPath, parent: nil)
+        root.attached = true
+        root.pendingJobs = 1
+        var st = stat()
+        if lstat(rootPath, &st) == 0 { root.mtime = Walker.date(st.st_mtimespec) }
+        self.root = root
+        current = root
+        assembler = TreeAssembler()
+        searchHits = []
+
+        let scanner = Scanner(options: settings.scanOptions(hasFullDiskAccess: hasFullDiskAccess))
+        self.scanner = scanner
         isScanning = true
         progressFiles = 0
         progressBytes = 0
+        scanElapsed = 0
         lastScanSeconds = nil
         scanStart = Date()
-        startTimer()
-
-        DispatchQueue.global(qos: .utility).async {
-            let (out, jobs) = scanner.skeleton(rootPath: rootPath)
+        publish()
+        scanner.start(target: root, path: rootPath) { [weak self] in
             DispatchQueue.main.async {
-                guard self.scanner === scanner else { return }
-                self.root = out.node
-                self.current = out.node
-                self.allDirs = out.dirs
-                self.artifactBuf = out.artifacts
-                self.fileBuf = out.files
-                self.unreadableBuf = out.unreadable
-                self.dirty = true
-                self.publish()
-                scanner.run(jobs: jobs, onResult: { job, result in
-                    DispatchQueue.main.async {
-                        guard self.scanner === scanner, !job.placeholder.isGone else { return }
-                        Scanner.graft(job.placeholder, result)
-                        self.allDirs.append(contentsOf: result.dirs)
-                        self.artifactBuf.append(contentsOf: result.artifacts)
-                        self.fileBuf.append(contentsOf: result.files)
-                        self.unreadableBuf += result.unreadable
-                        self.dirty = true
-                    }
-                }, onFinish: {
-                    DispatchQueue.main.async {
-                        guard self.scanner === scanner else { return }
-                        self.finishScan()
-                    }
-                })
+                guard let self, self.scanner === scanner else { return }
+                self.finishScan()
             }
         }
+        startTimer()
     }
 
     func cancelScan() { scanner?.cancel() }
@@ -153,35 +170,137 @@ final class AppModel {
     }
 
     private func startTimer() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.tick() }
     }
 
     private func tick() {
-        if let s = scanner?.progress.snapshot {
-            progressFiles = s.files
-            progressBytes = s.bytes
+        var changed = false
+        if let s = scanner {
+            let snap = s.progress.snapshot
+            progressFiles = snap.files
+            progressBytes = snap.bytes
+            scanElapsed = Date().timeIntervalSince(scanStart)
+            changed = absorb(s) || changed
         }
-        if dirty { publish() }
+        for r in refreshers { changed = absorb(r.scanner) || changed }
+        if changed { publish() }
+        if scanner == nil && refreshers.isEmpty {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func absorb(_ s: Scanner) -> Bool {
+        let results = s.drain()
+        for r in results { assembler.apply(r) }
+        return !results.isEmpty
     }
 
     private func publish() {
-        dirty = false
-        artifacts = artifactBuf
-        bigFiles = fileBuf
-        unreadableCount = unreadableBuf
+        artifacts = assembler.artifacts
+        bigFiles = assembler.bigFiles
+        unreadableCount = assembler.unreadable
+        protectedCount = assembler.protectedCount
         revision &+= 1
     }
 
     private func finishScan() {
-        tick()
-        publish()
+        if let s = scanner { _ = absorb(s) }
+        scanner = nil
         isScanning = false
         lastScanSeconds = Date().timeIntervalSince(scanStart)
-        timer?.invalidate()
-        timer = nil
+        publish()
+        tick()
         volume = .read()
         if !searchText.isEmpty { runSearch() }
+    }
+
+    /// Rescans one folder of the tree, e.g. after something inside it was cleaned. Folders at the
+    /// depth limit get listed, `settings.depthLimit` levels deep from there.
+    func refresh(_ node: DirNode) {
+        guard !isScanning, !node.isGone, node.fixedPath == nil, !node.skipped else { return }
+        let path = node.path
+        // Overlapping refreshes would count the same files twice.
+        if refreshingPaths.contains(where: { $0 == path || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }) { return }
+
+        var n: DirNode? = node.parent
+        while let x = n {
+            x.size -= node.size
+            x.fileCount -= node.fileCount
+            n = x.parent
+        }
+        for c in node.children { c.removed = true }
+        for f in node.files { f.removed = true }
+        for a in assembler.artifacts where a.owner === node { a.removed = true }
+        node.children = []
+        node.files = []
+        node.size = 0
+        node.fileCount = 0
+        node.unreadable = false
+        node.truncated = false
+        node.unmeasured = false
+        node.isProtected = false
+        node.pendingJobs = 1
+        pruneRemoved()
+
+        var options = settings.scanOptions(hasFullDiskAccess: hasFullDiskAccess)
+        if Privacy.isPromptPath(path) { options.protectedPaths = []; options.protectedParents = [] }
+        let scanner = Scanner(options: options)
+        refreshers.append((scanner, node))
+        refreshingPaths.insert(path)
+        scanner.start(target: node, path: path) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, let i = self.refreshers.firstIndex(where: { $0.scanner === scanner }) else { return }
+                _ = self.absorb(scanner)
+                self.refreshers.remove(at: i)
+                self.refreshingPaths.remove(path)
+                self.publish()
+                self.volume = .read()
+                if !self.searchText.isEmpty { self.runSearch() }
+            }
+        }
+        startTimer()
+        publish()
+    }
+
+    /// Lists a folder that sits at the depth limit, then opens it.
+    func index(_ node: DirNode) {
+        refresh(node)
+        current = node
+        section = .explorer
+    }
+
+    /// The tree folder at `path`, or the deepest folder above it that is in the tree.
+    func node(at path: String) -> (node: DirNode, exact: Bool)? {
+        guard let root else { return nil }
+        let base = root.path
+        if path == base { return (root, true) }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        var n = root
+        for comp in path.dropFirst(prefix.count).split(separator: "/") {
+            guard let c = n.children.first(where: { $0.name == comp }) else { return (n, false) }
+            n = c
+        }
+        return (n, true)
+    }
+
+    /// Brings the tree up to date for folders whose contents changed outside a scan.
+    func refreshTree(paths: [String]) {
+        guard root != nil, !isScanning else { return }
+        var nodes: [DirNode] = []
+        for p in paths {
+            guard let hit = node(at: p) else { continue }
+            if hit.exact || hit.node.truncated, hit.node !== root { nodes.append(hit.node) }
+        }
+        // Parents first; drop folders inside another one being refreshed.
+        nodes.sort { $0.path.count < $1.path.count }
+        var chosen: [DirNode] = []
+        for n in nodes where !chosen.contains(where: { $0 === n || n.path.hasPrefix($0.path + "/") }) {
+            chosen.append(n)
+        }
+        chosen.forEach(refresh)
     }
 
     // MARK: Search
@@ -192,8 +311,8 @@ final class AppModel {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else { searchHits = []; return }
         let needle = Array(q.lowercased().utf8)
-        let dirs = allDirs
-        let files = fileBuf
+        let dirs = assembler.dirs
+        let files = assembler.bigFiles
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) {
             var hits: [SearchHit] = []
             for d in dirs where nameMatches(d.name, needle) { hits.append(.dir(d)) }
@@ -210,8 +329,16 @@ final class AppModel {
     // MARK: Navigation & Finder
 
     func open(_ node: DirNode) {
-        current = node
-        section = .explorer
+        if node.fixedPath != nil {
+            reveal(node.path)
+            return
+        }
+        if node.truncated && !node.unmeasured && !node.pending {
+            index(node)
+        } else {
+            current = node
+            section = .explorer
+        }
         searchText = ""
     }
 
@@ -224,36 +351,63 @@ final class AppModel {
         NSPasteboard.general.setString(path, forType: .string)
     }
 
-    func openFullDiskAccess() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
+    func openFullDiskAccess() { Privacy.openFullDiskAccessSettings() }
+
+    /// Scans again with the folders macOS asks about included.
+    func includeProtectedAndRescan() {
+        settings.skipProtected = false
+        startScan()
     }
 
     // MARK: Removing things
 
-    /// Moves to the Trash (undoable from Finder).
+    /// Moves to the Trash (undoable from Finder, or with Undo in the toast).
     func trash(dirs: [DirNode], files: [FileItem]) {
         var moved: Int64 = 0
         var failed: [String] = []
+        var records: [(String, URL)] = []
         for d in dirs where !d.isGone {
+            let p = d.path
             do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: d.path), resultingItemURL: nil)
+                var out: NSURL?
+                try FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: &out)
+                if let out { records.append((p, out as URL)) }
                 moved += d.size
                 detach(d)
             } catch { failed.append(d.name) }
         }
         for f in files where !f.isGone {
+            let p = f.path
             do {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: f.path), resultingItemURL: nil)
+                var out: NSURL?
+                try FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: &out)
+                if let out { records.append((p, out as URL)) }
                 moved += f.size
                 detach(f)
             } catch { failed.append(f.name) }
         }
-        pruneRemoved(keeping: dirs as [AnyObject] + files as [AnyObject])
-        var text = "Moved \(Fmt.size(moved)) to the Trash. Empty the Trash to free the space."
+        withExtendedLifetime((dirs, files)) { pruneRemoved() }
+        lastTrash = records
+        var text = "Moved \(Fmt.size(moved)) to the Trash."
         if !failed.isEmpty { text += " Couldn't move: \(failed.prefix(3).joined(separator: ", "))." }
-        message = text
+        toast = ToastMessage(text: text, canUndo: !records.isEmpty)
+        measureTargets(ids: ["trash"])
+    }
+
+    func undoTrash() {
+        let records = lastTrash
+        lastTrash = []
+        var restored = 0
+        for r in records {
+            do {
+                try FileManager.default.moveItem(at: r.trashed, to: URL(fileURLWithPath: r.original))
+                restored += 1
+            } catch {}
+        }
+        refreshTree(paths: Array(Set(records.map { ($0.original as NSString).deletingLastPathComponent })))
+        toast = ToastMessage(text: restored == records.count
+                             ? "Put back \(restored) item\(restored == 1 ? "" : "s")."
+                             : "Put back \(restored) of \(records.count) items; the rest are no longer in the Trash.")
         measureTargets(ids: ["trash"])
     }
 
@@ -276,11 +430,11 @@ final class AppModel {
             DispatchQueue.main.async {
                 let freed = done.reduce(Int64(0)) { $0 + $1.size }
                 for d in done { self.detach(d) }
-                self.pruneRemoved(keeping: done)
+                withExtendedLifetime(done) { self.pruneRemoved() }
                 self.isDeleting = false
                 var text = "Freed \(Fmt.size(freed)) by deleting \(done.count) folder\(done.count == 1 ? "" : "s")."
                 if !failed.isEmpty { text += " \(failed.count) couldn't be fully removed." }
-                self.message = text
+                self.toast = ToastMessage(text: text)
             }
         }
     }
@@ -288,11 +442,11 @@ final class AppModel {
     private func detach(_ d: DirNode) {
         guard !d.removed else { return }
         d.removed = true
-        var a = d.parent
+        var a = d.container
         while let n = a {
             n.size -= d.size
             n.fileCount -= d.fileCount
-            a = n.parent
+            a = n.container
         }
         d.parent?.children.removeAll { $0 === d }
     }
@@ -304,59 +458,109 @@ final class AppModel {
         while let n = a {
             n.size -= f.size
             n.fileCount -= 1
-            a = n.parent
+            a = n.container
         }
         f.parent?.files.removeAll { $0 === f }
     }
 
-    private func pruneRemoved(keeping: [AnyObject]) {
-        withExtendedLifetime(keeping) {
-            allDirs.removeAll { $0.isGone }
-            artifactBuf.removeAll { $0.isGone }
-            fileBuf.removeAll { $0.isGone }
-            searchHits.removeAll { $0.isGone }
-            if let c = current, c.isGone {
-                current = c.ancestors.last { !$0.isGone } ?? root
-            }
+    private func pruneRemoved() {
+        assembler.dirs.removeAll { $0.isGone }
+        assembler.artifacts.removeAll { $0.isGone }
+        assembler.bigFiles.removeAll { $0.isGone }
+        searchHits.removeAll { $0.isGone }
+        if let c = current, c.isGone {
+            current = c.ancestors.last { !$0.isGone } ?? root
         }
         publish()
         volume = .read()
     }
 
-    // MARK: Quick clean targets
+    // MARK: Clean targets
+
+    private static let sizeCacheKey = "targetSizes"
+
+    private func loadTargets() {
+        let cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
+        targets = CleanTarget.catalog(sessionAgeDays: settings.sessionAgeDays)
+            .filter(\.isInstalled)
+            .map { t in
+                var t = t
+                if let s = cache[t.id] { t.size = s.int64Value; t.stale = true }
+                return t
+            }
+    }
+
+    /// Call when settings that change the catalog were edited.
+    func settingsChanged() {
+        if settings.sessionAgeDays != observedSessionAge {
+            observedSessionAge = settings.sessionAgeDays
+            loadTargets()
+            measureTargets()
+        }
+    }
+
+    func rediscoverTargets() {
+        loadTargets()
+        measureTargets()
+    }
 
     func measureTargets(ids: Set<String>? = nil) {
         let snapshot = targets.filter { ids == nil || ids!.contains($0.id) }
         // Measured in parallel so one huge cache (Bazel sandboxes) doesn't hold up the rest.
         for t in snapshot {
+            guard !measuringTargets.contains(t.id) else { continue }
+            measuringTargets.insert(t.id)
             measureQueue.addOperation {
                 let r = CleanTarget.measure(t)
-                DispatchQueue.main.async {
-                    guard let i = self.targets.firstIndex(where: { $0.id == t.id }) else { return }
-                    self.targets[i].size = r.bytes
-                    self.targets[i].blocked = r.blocked
-                }
+                DispatchQueue.main.async { self.store(t.id, r) }
             }
         }
     }
 
+    private func store(_ id: String, _ r: (bytes: Int64, blocked: Bool, unavailable: String?)) {
+        measuringTargets.remove(id)
+        guard let i = targets.firstIndex(where: { $0.id == id }) else { return }
+        targets[i].size = r.unavailable == nil ? r.bytes : nil
+        targets[i].blocked = r.blocked
+        targets[i].unavailable = r.unavailable
+        targets[i].stale = false
+        var cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
+        if r.unavailable == nil { cache[id] = NSNumber(value: r.bytes) } else { cache[id] = nil }
+        UserDefaults.standard.set(cache, forKey: Self.sizeCacheKey)
+    }
+
+    var reclaimable: Int64 { targets.reduce(0) { $0 + ($1.size ?? 0) } }
+
     func clean(_ target: CleanTarget) {
-        busyTargets.insert(target.id)
-        let before = target.size ?? 0
+        clean([target])
+    }
+
+    /// Cleans one after another, re-measures each, and refreshes those folders in the scanned tree.
+    func clean(_ list: [CleanTarget]) {
+        let list = list.filter { !busyTargets.contains($0.id) }
+        guard !list.isEmpty else { return }
+        for t in list { busyTargets.insert(t.id) }
+        let paths = list.flatMap(\.existingPaths)
         DispatchQueue.global(qos: .userInitiated).async {
-            let failed = CleanTarget.clean(target)
-            let after = CleanTarget.measure(target)
-            DispatchQueue.main.async {
-                if let i = self.targets.firstIndex(where: { $0.id == target.id }) {
-                    self.targets[i].size = after.bytes
-                    self.targets[i].blocked = after.blocked
+            var freed: Int64 = 0
+            var failed = 0
+            for t in list {
+                let before = t.size ?? 0
+                failed += CleanTarget.clean(t)
+                let after = CleanTarget.measure(t)
+                freed += max(before - after.bytes, 0)
+                DispatchQueue.main.async {
+                    self.store(t.id, after)
+                    self.busyTargets.remove(t.id)
                 }
-                self.busyTargets.remove(target.id)
+            }
+            DispatchQueue.main.async {
                 self.volume = .read()
-                var text = "Freed \(Fmt.size(before - after.bytes)) from \(target.title)."
-                if failed > 0 { text += " \(failed) item\(failed == 1 ? "" : "s") were in use or protected." }
-                if self.root != nil { text += " Rescan to refresh folder sizes." }
-                self.message = text
+                let what = list.count == 1 ? list[0].title : "\(list.count) items"
+                var text = "Freed \(Fmt.size(freed)) from \(what)."
+                if failed > 0 { text += " \(failed) item\(failed == 1 ? " was" : "s were") in use or protected." }
+                self.toast = ToastMessage(text: text)
+                self.refreshTree(paths: paths)
             }
         }
     }

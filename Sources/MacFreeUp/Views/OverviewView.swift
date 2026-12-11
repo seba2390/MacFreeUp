@@ -4,154 +4,183 @@ struct OverviewView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let _ = model.revision
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                DiskHeader()
-
-                if model.unreadableCount > 0 {
-                    AccessBanner(count: model.unreadableCount)
-                }
-
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Quick clean").font(.title3.bold())
-                            Text("Caches and leftovers that apps and tools recreate on their own.")
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            model.measureTargets()
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
-                        ForEach(model.targets.sorted { ($0.size ?? 0) > ($1.size ?? 0) }) { t in
-                            TargetCard(target: t)
-                        }
-                    }
-                }
-
-                if let root = model.root {
-                    BiggestFolders(root: root)
-                    if !model.artifacts.isEmpty { ArtifactsTeaser() }
-                } else {
-                    Card { ScanPrompt().frame(height: 220) }
+            VStack(alignment: .leading, spacing: 20) {
+                SummaryCard()
+                if model.root != nil { AccessBanner() }
+                ScanSummary()
+                ForEach(CleanCategory.allCases) { c in
+                    CategorySection(category: c)
                 }
             }
             .padding(24)
-            .frame(maxWidth: 1100, alignment: .leading)
+            .frame(maxWidth: 1240, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
     }
 }
 
-private struct DiskHeader: View {
+// MARK: - Summary
+
+private struct SummaryCard: View {
     @Environment(AppModel.self) private var model
+    @State private var confirm = false
 
     var body: some View {
-        let _ = model.revision
-        VStack(alignment: .leading, spacing: 10) {
-            if let v = model.volume {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(Fmt.size(v.available)).font(.system(size: 34, weight: .bold, design: .rounded))
-                    Text("available").font(.title3).foregroundStyle(.secondary)
+        let safe = model.targets.filter { $0.isSafe && $0.canClean }
+        let safeSize = safe.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let measuring = !model.measuringTargets.isEmpty
+        Card(padding: 20) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top) {
+                    if let v = model.volume {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(v.name.uppercased())
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(Fmt.size(v.available))
+                                    .font(.system(size: 32, weight: .bold, design: .rounded))
+                                Text("available").font(.title3).foregroundStyle(.secondary)
+                            }
+                            Text("\(Fmt.size(v.used)) used of \(Fmt.size(v.total))")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
                     Spacer()
-                    Text("\(Fmt.size(v.used)) used of \(Fmt.size(v.total))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if measuring { ProgressView().controlSize(.mini) }
+                            Text("CAN BE FREED")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(Fmt.size(model.reclaimable))
+                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .foregroundStyle(.green)
+                            .contentTransition(.numericText())
+                        HStack(spacing: 8) {
+                            Button {
+                                model.rediscoverTargets()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .help("Measure all caches again (⇧⌘R)")
+                            .disabled(measuring)
+                            Button("Clean Safe Caches (\(Fmt.size(safeSize)))…") { confirm = true }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .disabled(safe.isEmpty)
+                                .help("Deletes every cache that's recreated automatically. Items with a warning sign aren't included.")
+                        }
+                    }
                 }
-                UsageBar(fraction: v.usedFraction, tint: UsageBar.color(forUsed: v.usedFraction), height: 12)
+                DiskBar()
             }
-            if let root = model.root {
-                let stats = "\(Fmt.files(root.fileCount)), \(Fmt.size(root.size))"
-                if model.isScanning {
-                    Text("Scanning \(Fmt.tilde(root.path))… \(stats) so far")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if let secs = model.lastScanSeconds {
-                    Text("Scanned \(Fmt.tilde(root.path)) in \(String(format: "%.1f", secs)) s: \(stats)")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
+        }
+        .confirmationDialog("Clean \(safe.count) caches (\(Fmt.size(safeSize)))?", isPresented: $confirm) {
+            Button("Clean \(Fmt.size(safeSize))", role: .destructive) { model.clean(safe) }
+        } message: {
+            Text(safe.map { "\($0.title) · \(Fmt.size($0.size ?? 0))" }.joined(separator: "\n")
+                 + "\n\nThese are recreated automatically when needed. Trash, old sessions, models and other items with a warning are left alone.")
         }
     }
 }
 
-private struct TargetCard: View {
+/// Disk usage split into what each category could free, the rest of the used space, and free space.
+private struct DiskBar: View {
     @Environment(AppModel.self) private var model
-    let target: CleanTarget
-    @State private var confirm = false
 
     var body: some View {
-        let busy = model.busyTargets.contains(target.id)
-        let _ = model.runningAppsRevision
-        let blocker = target.runningBlocker
-        Card {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Image(systemName: target.symbol)
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 24)
-                    Text(target.title).font(.headline)
-                    Spacer()
-                    sizeLabel
-                }
-                Text(target.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                HStack {
-                    if target.blocked {
-                        Button("Needs Full Disk Access…") { model.openFullDiskAccess() }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                    } else if let blocker {
-                        Label("Quit \(blocker) first", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else if let note = target.note {
-                        Label(note, systemImage: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button("Clean…") { confirm = true }
-                            .disabled((target.size ?? 0) < 1_000_000 || target.blocked || blocker != nil)
-                            .help(blocker.map { "Quit \($0) before cleaning this" } ?? "")
-                    }
-                }
+        if let v = model.volume, v.total > 0 {
+            let parts = CleanCategory.allCases.map { c in
+                (c, model.targets.filter { $0.category == c }.reduce(Int64(0)) { $0 + ($1.size ?? 0) })
             }
-            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-        }
-        .confirmationDialog("Delete \(Fmt.size(target.size ?? 0)) of \(target.title.lowercased())?",
-                            isPresented: $confirm) {
-            Button("Delete", role: .destructive) { model.clean(target) }
-        } message: {
-            Text((target.olderThanDays == nil
-                    ? "The contents of these folders are deleted permanently:\n"
-                    : "Old files in these folders are deleted permanently:\n")
-                 + target.existingPaths.map(Fmt.tilde).joined(separator: "\n")
-                 + "\n\n" + (target.warning ?? "They're recreated when needed."))
+            let freeable = parts.reduce(Int64(0)) { $0 + $1.1 }
+            let other = max(v.used - freeable, 0)
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { g in
+                    HStack(spacing: 2) {
+                        segment(other, of: v.total, width: g.size.width, color: Color.primary.opacity(0.28))
+                        ForEach(parts, id: \.0) { c, size in
+                            segment(size, of: v.total, width: g.size.width, color: c.tint)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .frame(height: 14)
+                HStack(spacing: 16) {
+                    legend("Used by other files", color: Color.primary.opacity(0.28), size: other)
+                    ForEach(parts, id: \.0) { c, size in
+                        legend(c.rawValue, color: c.tint, size: size)
+                    }
+                    legend("Free", color: Color.primary.opacity(0.07), size: v.available)
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+            }
         }
     }
 
-    @ViewBuilder private var sizeLabel: some View {
-        if target.blocked {
-            Image(systemName: "lock.fill").foregroundStyle(.secondary)
-        } else if let s = target.size {
-            Text(s == 0 ? "Empty" : Fmt.size(s))
-                .font(.headline.monospacedDigit())
-                .foregroundStyle(s > 1_000_000_000 ? .primary : .secondary)
+    private func segment(_ size: Int64, of total: Int64, width: CGFloat, color: Color) -> some View {
+        let w = width * CGFloat(Double(size) / Double(total))
+        return Rectangle().fill(color).frame(width: size > 0 ? max(w, 3) : 0)
+    }
+
+    private func legend(_ name: String, color: Color, size: Int64) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 9, height: 9)
+            Text(name).foregroundStyle(.secondary)
+            Text(Fmt.size(size)).monospacedDigit()
+        }
+        .lineLimit(1)
+    }
+}
+
+// MARK: - Scan results
+
+private struct ScanSummary: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let _ = model.revision
+        if let root = model.root {
+            HStack(alignment: .top, spacing: 16) {
+                BiggestFolders(root: root)
+                VStack(spacing: 16) {
+                    ResultTile(symbol: "hammer.fill", tint: .orange, title: "Build artifacts",
+                               value: model.artifacts.reduce(Int64(0)) { $0 + $1.size },
+                               caption: "\(model.artifacts.count) rebuildable folders",
+                               action: "Review") { model.section = .artifacts }
+                    ResultTile(symbol: "doc.fill", tint: .pink, title: "Large files",
+                               value: model.bigFiles.reduce(Int64(0)) { $0 + $1.size },
+                               caption: "\(model.bigFiles.count) files of \(model.settings.bigFileMB) MB or more",
+                               action: "Review") { model.section = .largeFiles }
+                }
+                .frame(width: 280)
+            }
         } else {
-            ProgressView().controlSize(.small)
+            Card {
+                HStack(spacing: 14) {
+                    IconTile(symbol: "magnifyingglass", tint: .accentColor, size: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Find what else is using space").font(.headline)
+                        Text("Scan a folder to see its biggest folders, build artifacts and large files. Folders are listed \(model.settings.depthDescription.lowercased()) deep; deeper ones are only added up, which keeps scans quick.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 16)
+                    Button("Choose Folder…") { model.chooseAndScan() }
+                    Button("Scan Home Folder") { model.startScan(path: NSHomeDirectory()) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
         }
     }
 }
@@ -162,45 +191,312 @@ private struct BiggestFolders: View {
 
     var body: some View {
         let _ = model.revision
-        let top = root.children.sorted { $0.size > $1.size }.prefix(10)
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Biggest folders in \(Fmt.tilde(root.path))").font(.title3.bold())
-                Spacer()
-                Button("Open Explorer") { model.open(root) }.buttonStyle(.link)
-            }
-            Card {
-                VStack(spacing: 6) {
+        let top = root.children.filter { !$0.removed }.sorted { $0.size > $1.size }.prefix(8)
+        Card(padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Biggest in \(Fmt.tilde(root.path))").font(.headline)
+                    Text(status(root))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer()
+                    Button("Open Explorer") { model.open(root) }
+                        .buttonStyle(.link)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 8)
+                VStack(spacing: 4) {
                     ForEach(Array(top)) { d in
-                        SizeRow(icon: "folder.fill", name: d.name, size: d.size, total: root.size,
-                                tag: d.artifact?.rawValue, locked: d.unreadable, pending: d.pending)
+                        SizeRow(icon: d.isProtected ? "lock.fill" : "folder.fill",
+                                iconColor: d.isProtected ? .secondary : .accentColor,
+                                name: d.name, size: d.size, total: root.size,
+                                tag: d.artifact?.rawValue, locked: d.unreadable, pending: d.pending,
+                                dimmed: d.isProtected || d.unmeasured,
+                                onTrash: d.isProtected ? nil : { model.trash(dirs: [d], files: []) })
                             .onTapGesture { model.open(d) }
                     }
+                    if top.isEmpty {
+                        Text(model.isScanning ? "Scanning…" : "Nothing found")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+        }
+    }
+
+    private func status(_ root: DirNode) -> String {
+        let stats = "\(Fmt.files(root.fileCount)), \(Fmt.size(root.size))"
+        if model.isScanning { return "Scanning… \(stats) so far" }
+        if let s = model.lastScanSeconds { return "\(stats) · scanned in \(Fmt.duration(s))" }
+        return stats
+    }
+}
+
+private struct ResultTile: View {
+    let symbol: String
+    let tint: Color
+    let title: String
+    let value: Int64
+    let caption: String
+    let action: String
+    let perform: () -> Void
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    IconTile(symbol: symbol, tint: tint)
+                    Text(title).font(.headline)
+                    Spacer()
+                    Button(action, action: perform)
+                        .controlSize(.small)
+                }
+                Text(Fmt.size(value))
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Clean targets
+
+private struct CategorySection: View {
+    @Environment(AppModel.self) private var model
+    let category: CleanCategory
+    @State private var showEmpty = false
+    @State private var confirm = false
+
+    private static let emptyBelow: Int64 = 1_000_000
+
+    var body: some View {
+        let _ = model.runningAppsRevision
+        let all = model.targets.filter { $0.category == category }
+            .sorted { ($0.size ?? -1, $1.title) > ($1.size ?? -1, $0.title) }
+        let isEmpty: (CleanTarget) -> Bool = {
+            ($0.size ?? 0) < Self.emptyBelow && $0.unavailable == nil && !$0.blocked
+                && $0.size != nil && !model.busyTargets.contains($0.id)
+        }
+        let shown = showEmpty ? all : all.filter { !isEmpty($0) }
+        let hidden = all.count - all.filter { !isEmpty($0) }.count
+        let total = all.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let safe = all.filter { $0.isSafe && $0.canClean }
+        let safeSize = safe.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+
+        if !all.isEmpty {
+            Card(padding: 0) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        IconTile(symbol: category.symbol, tint: category.tint, size: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(category.rawValue).font(.title3.bold())
+                                Text("\(all.count) found").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(category.blurb)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 12)
+                        Text(Fmt.size(total))
+                            .font(.system(size: 20, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                        Button("Clean All…") { confirm = true }
+                            .disabled(safe.isEmpty)
+                            .help(safe.isEmpty ? "Nothing safe to clean here right now"
+                                  : "Cleans \(safe.count) items (\(Fmt.size(safeSize))). Items with a warning sign are left alone.")
+                    }
+                    .padding(16)
+                    Divider()
+                    let columns = [GridItem(.flexible(), spacing: 0), GridItem(.flexible(), spacing: 0)]
+                    LazyVGrid(columns: columns, spacing: 0) {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { i, t in
+                            TargetRow(target: t, showDivider: i < shown.count - (shown.count % 2 == 0 ? 2 : 1))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    if hidden > 0 {
+                        Divider()
+                        Button {
+                            withAnimation(.snappy) { showEmpty.toggle() }
+                        } label: {
+                            Label(showEmpty ? "Hide items with nothing to clean"
+                                            : "\(hidden) more with nothing to clean",
+                                  systemImage: showEmpty ? "chevron.up" : "chevron.down")
+                                .font(.callout)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .confirmationDialog("Clean \(safe.count) \(category.rawValue.lowercased()) items (\(Fmt.size(safeSize)))?",
+                                isPresented: $confirm) {
+                Button("Clean \(Fmt.size(safeSize))", role: .destructive) { model.clean(safe) }
+            } message: {
+                Text(safe.map { "\($0.title) · \(Fmt.size($0.size ?? 0))" }.joined(separator: "\n")
+                     + "\n\nThey're recreated when needed.")
             }
         }
     }
 }
 
-private struct ArtifactsTeaser: View {
+private struct TargetRow: View {
     @Environment(AppModel.self) private var model
+    let target: CleanTarget
+    let showDivider: Bool
+    @State private var confirm = false
+    @State private var hovering = false
+    @State private var showInfo = false
 
     var body: some View {
-        let _ = model.revision
-        let total = model.artifacts.reduce(Int64(0)) { $0 + $1.size }
-        Card {
-            HStack(spacing: 14) {
-                Image(systemName: "hammer.fill").font(.title2).foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Fmt.size(total)) in \(model.artifacts.count) rebuildable build folders")
-                        .font(.headline)
-                    Text("Rust target, node_modules, Python venvs and similar. Their projects recreate them on the next build.")
-                        .foregroundStyle(.secondary)
+        let busy = model.busyTargets.contains(target.id)
+        let measuring = model.measuringTargets.contains(target.id)
+        let blocker = target.runningBlocker
+        HStack(spacing: 10) {
+            IconTile(symbol: target.symbol, tint: target.category.tint, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(target.title).fontWeight(.medium).lineLimit(1)
+                    if !target.isSafe {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .help(target.warning ?? "")
+                    }
                 }
-                Spacer()
-                Button("Review") { model.section = .artifacts }
-                    .buttonStyle(.borderedProminent)
+                status(blocker: blocker)
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            sizeLabel(measuring: measuring)
+                .frame(minWidth: 64, alignment: .trailing)
+            Group {
+                if busy {
+                    ProgressView().controlSize(.small).frame(width: 56)
+                } else {
+                    Button("Clear") { confirm = true }
+                        .controlSize(.small)
+                        .frame(width: 56)
+                        .disabled(!target.canClean)
+                        .help(blocker.map { "Quit \($0) before clearing this" } ?? "Delete these files")
+                }
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(hovering ? Color.primary.opacity(0.035) : .clear)
+        .overlay(alignment: .bottom) {
+            if showDivider { Divider().padding(.leading, 54) }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .onTapGesture { showInfo = true }
+        .popover(isPresented: $showInfo, arrowEdge: .bottom) { TargetInfo(target: target) }
+        .contextMenu {
+            if case .folders = target.engine {
+                ForEach(target.existingPaths, id: \.self) { p in
+                    Button("Show \(Fmt.tilde(p)) in Finder") { model.reveal(p) }
+                }
+                Button("Copy Paths") { model.copyPath(target.existingPaths.joined(separator: "\n")) }
+                Divider()
+            }
+            Button("Measure Again") { model.measureTargets(ids: [target.id]) }
+            Button("Clear…") { confirm = true }.disabled(!target.canClean)
+        }
+        .confirmationDialog("Clear \(Fmt.size(target.size ?? 0)) from \(target.title)?", isPresented: $confirm) {
+            Button("Clear", role: .destructive) { model.clean(target) }
+        } message: {
+            Text(target.confirmText)
+        }
+    }
+
+    @ViewBuilder private func status(blocker: String?) -> some View {
+        if target.blocked {
+            Label("Needs Full Disk Access", systemImage: "lock.fill").foregroundStyle(.secondary)
+        } else if let blocker {
+            Label("Quit \(blocker) to clear", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+        } else if let u = target.unavailable {
+            Text(u).foregroundStyle(.secondary)
+        } else if let note = target.note {
+            Text(note).foregroundStyle(.secondary)
+        } else {
+            Text(target.detail).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func sizeLabel(measuring: Bool) -> some View {
+        if target.blocked {
+            Image(systemName: "lock.fill").foregroundStyle(.tertiary)
+        } else if let s = target.size {
+            Text(s == 0 ? "Empty" : Fmt.size(s))
+                .font(.body.monospacedDigit().weight(s >= 1_000_000_000 ? .semibold : .regular))
+                .foregroundStyle(s == 0 ? .tertiary : (s >= 1_000_000_000 ? .primary : .secondary))
+                .opacity(target.stale ? 0.55 : 1)
+                .help(target.stale ? "From the last measurement; updating…" : "")
+        } else if measuring {
+            ProgressView().controlSize(.small)
+        } else {
+            Text("—").foregroundStyle(.tertiary)
+        }
+    }
+}
+
+private struct TargetInfo: View {
+    @Environment(AppModel.self) private var model
+    let target: CleanTarget
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                IconTile(symbol: target.symbol, tint: target.category.tint, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.title).font(.headline)
+                    Text(target.size.map(Fmt.size) ?? "Not measured").foregroundStyle(.secondary)
+                }
+            }
+            Text(target.detail).fixedSize(horizontal: false, vertical: true)
+            if let w = target.warning {
+                Label(w, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            switch target.engine {
+            case .docker:
+                Text("Measured and cleaned with the docker command, so Docker must be running.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .folders:
+                Divider()
+                Text("Folders").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(target.existingPaths, id: \.self) { p in
+                    HStack {
+                        Text(Fmt.tilde(p))
+                            .font(.callout.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button { model.reveal(p) } label: { Image(systemName: "arrow.right.circle") }
+                            .buttonStyle(.borderless)
+                            .help("Show in Finder")
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 400)
     }
 }

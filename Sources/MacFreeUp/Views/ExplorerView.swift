@@ -42,17 +42,21 @@ struct ExplorerView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                 Divider()
-                List(rows, selection: $selection) { row in
-                    rowView(row, total: cur.size)
-                }
-                .contextMenu(forSelectionType: AnyHashable.self) { ids in
-                    menu(for: resolve(ids, in: rows))
-                } primaryAction: { ids in
-                    let chosen = resolve(ids, in: rows)
-                    if chosen.dirs.count == 1, chosen.files.isEmpty {
-                        model.current = chosen.dirs[0]
-                    } else if let f = chosen.files.first {
-                        model.reveal(f.path)
+                if cur.truncated && !cur.pending && rows.isEmpty {
+                    NotIndexed(node: cur)
+                } else {
+                    List(rows, selection: $selection) { row in
+                        rowView(row, total: cur.size)
+                    }
+                    .contextMenu(forSelectionType: AnyHashable.self) { ids in
+                        menu(for: resolve(ids, in: rows))
+                    } primaryAction: { ids in
+                        let chosen = resolve(ids, in: rows)
+                        if chosen.dirs.count == 1, chosen.files.isEmpty {
+                            model.open(chosen.dirs[0])
+                        } else if let f = chosen.files.first {
+                            model.reveal(f.path)
+                        }
                     }
                 }
                 Divider()
@@ -67,18 +71,35 @@ struct ExplorerView: View {
     @ViewBuilder private func rowView(_ row: ExplorerRow, total: Int64) -> some View {
         switch row {
         case .dir(let d):
-            SizeRow(icon: "folder.fill", name: d.name, size: d.size, total: total,
+            SizeRow(icon: d.isProtected ? "lock.fill" : "folder.fill",
+                    iconColor: d.isProtected ? .secondary : .accentColor,
+                    name: d.name, size: d.size, total: total,
                     tag: d.artifact?.rawValue,
-                    detail: d.skipped ? "not scanned" : Fmt.files(d.fileCount),
-                    locked: d.unreadable, pending: d.pending)
+                    detail: detail(d),
+                    locked: d.unreadable, pending: d.pending,
+                    dimmed: d.isProtected || d.unmeasured,
+                    onTrash: d.isProtected ? nil : { trash(dirs: [d], files: []) })
         case .file(let f):
-            SizeRow(icon: "doc.fill", iconColor: .secondary, name: f.name, size: f.size, total: total,
-                    detail: Fmt.ago(f.mtime))
+            SizeRow(icon: "doc.fill", iconColor: .secondary, name: f.displayName, size: f.size, total: total,
+                    detail: Fmt.ago(f.mtime), onTrash: { trash(dirs: [], files: [f]) })
         case .loose(let size, let count):
             SizeRow(icon: "ellipsis.circle", iconColor: .secondary,
                     name: count == 1 ? "1 smaller file" : "\(count.formatted()) smaller files", size: size, total: total)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func detail(_ d: DirNode) -> String {
+        if d.skipped { return "not scanned" }
+        if d.isProtected { return "skipped: macOS asks first" }
+        if d.unmeasured { return "not measured" }
+        if d.truncated { return "\(Fmt.files(d.fileCount)) · not listed" }
+        return Fmt.files(d.fileCount)
+    }
+
+    private func trash(dirs: [DirNode], files: [FileItem]) {
+        model.trash(dirs: dirs, files: files)
+        selection = []
     }
 
     private func resolve(_ ids: Set<AnyHashable>, in rows: [ExplorerRow]) -> (dirs: [DirNode], files: [FileItem]) {
@@ -98,15 +119,15 @@ struct ExplorerView: View {
         let paths = chosen.dirs.map(\.path) + chosen.files.map(\.path)
         if !paths.isEmpty {
             if chosen.dirs.count == 1, chosen.files.isEmpty {
-                Button("Open") { model.current = chosen.dirs[0] }
+                let d = chosen.dirs[0]
+                Button(d.truncated ? "List Contents" : "Open") { model.open(d) }
+                Button("Rescan This Folder") { model.refresh(d) }
+                    .disabled(model.isScanning || d.skipped)
             }
             Button("Show in Finder") { paths.forEach(model.reveal) }
             Button("Copy Path") { model.copyPath(paths.joined(separator: "\n")) }
             Divider()
-            Button("Move to Trash", role: .destructive) {
-                model.trash(dirs: chosen.dirs, files: chosen.files)
-                selection = []
-            }
+            Button("Move to Trash", role: .destructive) { trash(dirs: chosen.dirs, files: chosen.files) }
         }
     }
 
@@ -114,7 +135,7 @@ struct ExplorerView: View {
         let chosen = resolve(selection, in: rows)
         let selectedSize = chosen.dirs.reduce(Int64(0)) { $0 + $1.size } + chosen.files.reduce(Int64(0)) { $0 + $1.size }
         return HStack {
-            Text("Double-click a folder to open it · Right-click for more")
+            Text("Double-click a folder to open it · Hover a row to trash it · Right-click for more")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -122,14 +143,33 @@ struct ExplorerView: View {
                 Text("\(chosen.dirs.count + chosen.files.count) selected · \(Fmt.size(selectedSize))")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Button("Move to Trash") {
-                    model.trash(dirs: chosen.dirs, files: chosen.files)
-                    selection = []
-                }
+                Button("Move to Trash") { trash(dirs: chosen.dirs, files: chosen.files) }
+                    .keyboardShortcut(.delete, modifiers: .command)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+
+private struct NotIndexed: View {
+    @Environment(AppModel.self) private var model
+    let node: DirNode
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "square.stack.3d.down.right")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("\(Fmt.size(node.size)) in \(Fmt.files(node.fileCount))")
+                .font(.title3.weight(.semibold))
+            Text("This folder is at the depth limit, so the scan only added it up.")
+                .foregroundStyle(.secondary)
+            Button("List Contents") { model.refresh(node) }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isScanning)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -164,9 +204,18 @@ private struct Breadcrumbs: View {
                 }
             }
             Spacer()
+            if node.pending { ProgressView().controlSize(.small) }
             Text("\(Fmt.size(node.size)) · \(Fmt.files(node.fileCount))")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
+            Button {
+                model.refresh(node)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.isScanning || node.pending || node.parent == nil)
+            .help(node.parent == nil ? "Use Scan in the toolbar to rescan everything" : "Rescan this folder")
         }
     }
 }
