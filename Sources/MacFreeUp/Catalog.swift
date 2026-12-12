@@ -40,6 +40,9 @@ extension CleanTarget {
         let children = Clutter.children
         let age = sessionAgeDays
         let fullDiskAccess = Privacy.hasFullDiskAccess()
+        // Downloads and the Desktop make macOS ask permission, so they're only read with Full
+        // Disk Access or after the user chose "Ask Each Time" (Settings → Privacy).
+        let readProtected = fullDiskAccess || !(UserDefaults.standard.object(forKey: "skipProtected") as? Bool ?? true)
 
         let updaterLeftovers = children(c) { $0.hasSuffix(".ShipIt") }
         let androidStudio = children(c + "/Google") { $0.hasPrefix("AndroidStudio") }
@@ -58,7 +61,8 @@ extension CleanTarget {
                 ["tasks", "checkpoints"].map { base + "/User/globalStorage/" + extensionID + "/" + $0 }
             }
         }
-        let downloads = Clutter.downloadLeftovers()
+        let downloads = readProtected ? Clutter.downloadLeftovers() : Clutter.DownloadLeftovers()
+        let screenshots = readProtected || !Privacy.isPromptPath(Clutter.screenshotFolder)
         let screenshotDays = 7
 
         var list: [CleanTarget] = [
@@ -534,7 +538,7 @@ extension CleanTarget {
                         warning: "Download them again if you need to reinstall.", deleteItems: true),
             CleanTarget(id: "screenshots", title: "Old screenshots",
                         detail: "Screenshots and screen recordings macOS saved to \(Fmt.tilde(Clutter.screenshotFolder)) more than \(screenshotDays) days ago.",
-                        symbol: "camera.viewfinder", category: .misc, paths: Clutter.screenshots(olderThan: Double(screenshotDays)),
+                        symbol: "camera.viewfinder", category: .misc, paths: screenshots ? Clutter.screenshots(olderThan: Double(screenshotDays)) : [],
                         warning: "The screenshots are deleted for good.", deleteItems: true),
             CleanTarget(id: "macos-installers", title: "macOS installers",
                         detail: "“Install macOS” apps left in Applications after an upgrade.",

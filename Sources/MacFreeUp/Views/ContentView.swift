@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(AppModel.self) private var model
+    @Environment(Updater.self) private var updater
 
     var body: some View {
         @Bindable var model = model
@@ -41,6 +42,8 @@ struct ContentView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
+        .overlay { UpdateOverlay() }
+        .animation(.snappy(duration: 0.25), value: updater.phase)
     }
 
     private func badge(for s: SidebarSection) -> Int {

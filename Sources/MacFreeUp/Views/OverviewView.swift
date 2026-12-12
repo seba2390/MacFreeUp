@@ -8,6 +8,7 @@ struct OverviewView: View {
             VStack(alignment: .leading, spacing: 20) {
                 SummaryCard()
                 if model.root != nil { AccessBanner() }
+                ProtectedFoldersCard()
                 ScanSummary()
                 ForEach(CleanCategory.allCases) { c in
                     CategorySection(category: c)
@@ -16,6 +17,41 @@ struct OverviewView: View {
             .padding(24)
             .frame(maxWidth: 1240, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+// MARK: - Privacy
+
+/// Without Full Disk Access, Downloads and the Desktop are left out instead of making macOS ask
+/// for each. This offers the one grant that covers everything, once.
+private struct ProtectedFoldersCard: View {
+    @Environment(AppModel.self) private var model
+    @AppStorage("protectedCardDismissed") private var dismissed = false
+
+    var body: some View {
+        let scanBannerShown = model.root != nil && (model.protectedCount > 0 || model.unreadableCount > 0)
+        if !model.hasFullDiskAccess && model.settings.skipProtected && !dismissed && !scanBannerShown {
+            HStack(spacing: 12) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title3)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Downloads and Desktop aren't checked yet").fontWeight(.semibold)
+                    Text("macOS asks permission for each of these folders. Grant Full Disk Access once to include unfinished downloads, duplicates and old screenshots without any prompts.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Not Now") { dismissed = true }
+                Button("Ask Each Time") { model.askForProtectedFolders() }
+                    .help("Check them now; macOS asks once for each folder")
+                Button("Grant Full Disk Access…") { model.openFullDiskAccess() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(12)
+            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 }

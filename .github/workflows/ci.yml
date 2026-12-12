@@ -37,7 +37,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pull requests from forks get no secrets: they build with an ad-hoc signature.
+      - name: Import the release signing certificate
+        if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: scripts/import-signing-cert.sh
       - run: ./make-app.sh --universal
+      - run: codesign -d -r- build/MacFreeUp.app
       - name: Both architectures are in the app
         run: |
           archs="$(lipo -archs build/MacFreeUp.app/Contents/MacOS/MacFreeUp)"

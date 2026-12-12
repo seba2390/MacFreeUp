@@ -29,7 +29,18 @@ jobs:
           grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: swift test
+      - name: Import the release signing certificate
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: scripts/import-signing-cert.sh
       - run: ./make-app.sh --universal
+      - name: Signed with the release certificate
+        run: |
+          codesign --verify --strict build/MacFreeUp.app
+          req="$(codesign -d -r- build/MacFreeUp.app 2>&1)"
+          echo "$req"
+          [[ "$req" == *'certificate root = H"'* ]] || { echo "::error::Not signed with the release certificate"; exit 1; }
       - name: Runs on Apple Silicon
         timeout-minutes: 5
         run: build/MacFreeUp.app/Contents/MacOS/MacFreeUp --list-targets | tail -n 1

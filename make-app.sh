@@ -29,12 +29,16 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MacFreeUp"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-cp Resources/AppIcon.icns LICENSE-MIT LICENSE-APACHE "$APP/Contents/Resources/"
+cp Resources/AppIcon.icns LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$APP/Contents/Resources/"
 
-# Sign with your Apple Development certificate when there is one: macOS then remembers
-# privacy permissions (Full Disk Access, folder prompts) across rebuilds. Otherwise fall back
-# to an ad-hoc signature, which macOS treats as a new app after every build.
-IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')
+# macOS ties privacy permissions (Full Disk Access, folder prompts) to the signature, so sign
+# with an identity that stays the same: MACFREEUP_SIGN_IDENTITY (releases use the project's
+# signing certificate, see scripts/import-signing-cert.sh), else your Apple Development
+# certificate. Without one, an ad-hoc signature makes every build a new app to macOS.
+IDENTITY="${MACFREEUP_SIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')
+fi
 if [[ -n "${IDENTITY:-}" ]]; then
     codesign --force --sign "$IDENTITY" "$APP" >/dev/null
     echo "Signed with $IDENTITY"
