@@ -99,7 +99,6 @@ final class AppModel {
         }
         Deleter.shared.resumeLeftovers()
         loadTargets()
-        measureTargets()
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -486,15 +485,27 @@ final class AppModel {
 
     private static let sizeCacheKey = "targetSizes"
 
+    @ObservationIgnored private var catalogGeneration = 0
+
+    /// Builds the catalog in the background (it lists Downloads and compares duplicate files),
+    /// then measures every target found on this Mac.
     private func loadTargets() {
-        let cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
-        targets = CleanTarget.catalog(sessionAgeDays: settings.sessionAgeDays)
-            .filter(\.isInstalled)
-            .map { t in
-                var t = t
-                if let s = cache[t.id] { t.size = s.int64Value; t.stale = true }
-                return t
+        catalogGeneration += 1
+        let generation = catalogGeneration
+        let age = settings.sessionAgeDays
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = CleanTarget.catalog(sessionAgeDays: age).filter(\.isInstalled)
+            DispatchQueue.main.async {
+                guard generation == self.catalogGeneration else { return }
+                let cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
+                self.targets = found.map { t in
+                    var t = t
+                    if let s = cache[t.id] { t.size = s.int64Value; t.stale = true }
+                    return t
+                }
+                self.measureTargets()
             }
+        }
     }
 
     /// Call when settings that change the catalog were edited.
@@ -502,13 +513,11 @@ final class AppModel {
         if settings.sessionAgeDays != observedSessionAge {
             observedSessionAge = settings.sessionAgeDays
             loadTargets()
-            measureTargets()
         }
     }
 
     func rediscoverTargets() {
         loadTargets()
-        measureTargets()
     }
 
     func measureTargets(ids: Set<String>? = nil) {

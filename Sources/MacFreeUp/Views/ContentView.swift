@@ -8,9 +8,7 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection: $model.section) {
                 ForEach(SidebarSection.allCases) { s in
-                    Label(s.rawValue, systemImage: s.symbol)
-                        .badge(badge(for: s))
-                        .tag(s)
+                    SidebarRow(section: s, badge: badge(for: s), selected: model.section == s)
                 }
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
@@ -66,6 +64,43 @@ struct ContentView: View {
             case .largeFiles: LargeFilesView()
             }
         }
+    }
+}
+
+/// A sidebar item that lights up under the pointer, like the selection but fainter.
+///
+/// The pointer is tracked both on the row's background, which covers the whole highlighted
+/// shape, and on the label, so the effect starts as soon as the pointer enters the highlight.
+private struct SidebarRow: View {
+    let section: SidebarSection
+    let badge: Int
+    let selected: Bool
+    @State private var overLabel = false
+    @State private var overRow = false
+
+    private static let hoverOutset = CGSize(width: 12, height: 10)
+
+    var body: some View {
+        let hovering = (overLabel || overRow) && !selected
+        Label(section.rawValue, systemImage: section.symbol)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // Grow the label's pointer area, then take the padding back so the layout doesn't change.
+            .padding(.vertical, Self.hoverOutset.height)
+            .padding(.horizontal, Self.hoverOutset.width)
+            .contentShape(Rectangle())
+            .onHover { overLabel = $0 }
+            .padding(.vertical, -Self.hoverOutset.height)
+            .padding(.horizontal, -Self.hoverOutset.width)
+            .badge(badge)
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.08 : 0))
+                    .padding(.horizontal, 10)
+                    .contentShape(Rectangle())
+                    .onHover { overRow = $0 }
+                    .animation(.easeOut(duration: 0.12), value: hovering)
+            )
+            .tag(section)
     }
 }
 

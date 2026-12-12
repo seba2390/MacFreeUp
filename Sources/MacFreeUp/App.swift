@@ -75,6 +75,9 @@ enum Benchmark {
             for (t, r) in rows.filter({ $0.0.category == c }).sorted(by: { $0.1.bytes > $1.1.bytes }) {
                 let size = r.unavailable ?? (r.blocked ? "blocked" : (r.partial ? "≥ " : "") + Fmt.size(r.bytes))
                 print("  \(size.padding(toLength: 22, withPad: " ", startingAt: 0)) \(t.title)\(t.isSafe ? "" : "  [warning]")")
+                if CommandLine.arguments.contains("--paths") {
+                    for p in t.existingPaths { print("      " + Fmt.tilde(p)) }
+                }
             }
         }
         print("\(installed.count) of \(all.count) targets installed, measured in \(String(format: "%.2f", Date().timeIntervalSince(start))) s")

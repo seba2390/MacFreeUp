@@ -7,13 +7,35 @@ SwiftUI, no dependencies, ~1 MB, Apple Silicon only (macOS 14+).
 
 - **Overview**: free space, how much can be freed, and a disk bar split by category. Below it, one
   card per category with every cache found on this Mac (tools that aren't installed are hidden):
-  - **Developer tools** (~45 known locations): Xcode, SwiftPM, CocoaPods, Docker (through the
-    `docker` CLI), Bazel, Homebrew, npm, Yarn, pnpm, Bun, Deno, Playwright, Puppeteer, Cypress, uv,
-    pip, Poetry, conda, pre-commit, Cargo, rustup, sccache, ccache, Go, Gradle, Maven, sbt,
-    Android Studio, JetBrains, VS Code, Composer, NuGet, Dart, Hex, Lean, Terraform, Vagrant and more.
-  - **AI tools**: Claude app caches and Cowork VM, Claude Code and Codex caches and old sessions,
-    ChatGPT, Cursor, Windsurf, Antigravity, Copilot, Gemini CLI, Hugging Face, PyTorch, Ollama, LM Studio.
-  - **System & apps**: Trash, logs, update leftovers, browser, Spotify, Slack and Teams caches.
+  - **Developer tools** (~70 entries): Xcode (and archives), SwiftPM, CocoaPods, Docker (through
+    the `docker` CLI), Lima/Colima, Bazel, Homebrew, npm, Yarn, pnpm, Bun, Deno, Metro, Playwright,
+    Puppeteer, Selenium, Cypress, uv, pip, virtualenv/Hatch/PDM, Poetry, conda, pyenv, mise/asdf/rbenv,
+    pre-commit, Cargo, rustup, sccache, ccache, vcpkg/Conan, Zig, Go, Gradle, Maven, sbt, Android
+    Studio, JetBrains, VS Code, VSCodium, Zed, Sublime Text, Nova, Warp, GitHub Desktop and other Git
+    apps, Postman/Insomnia/Bruno, Unity/Unreal/Godot, Julia, R, Haskell, Hex, opam, cpanm, NuGet,
+    Dart, Lean, Terraform/Pulumi, Kubernetes, Vagrant, and **old extension versions** that VS Code,
+    Cursor, Windsurf and the other VS Code–based editors leave behind.
+  - **AI tools**: Claude app caches and Cowork VM, Claude Code, Codex, Pi, Copilot CLI and Windsurf
+    old sessions, old Claude Code / Cursor CLI versions, Cline / Roo Code / Kilo Code old tasks,
+    OpenCode, Goose, Amp, Factory Droid, Gemini CLI, Qwen Code, Continue, ChatGPT and Atlas,
+    Perplexity and Comet, Cursor, Windsurf, Antigravity, Trae, Kiro, Copilot, and downloaded models
+    (Hugging Face, PyTorch, Whisper, Keras and other ML libraries, llama.cpp, Ollama, LM Studio, Jan,
+    GPT4All, Msty, AnythingLLM, DiffusionBee).
+  - **Miscellaneous**: things that quietly pile up: unfinished browser downloads (often hidden) and
+    other hidden files in Downloads, byte-identical duplicate downloads ("file (1).pdf"),
+    installers in Downloads, screenshots older than a week, leftover "Install macOS" apps,
+    iPhone/iPad firmware files and backups, caches of removed apps, saved window state, zsh
+    completion dumps, broken command links and (with Full Disk Access) Mail attachment downloads.
+  - **Leftovers of removed apps**: one row per app or tool that is no longer installed, gathering
+    what it left across `~/Library`: Application Support, Caches, Logs, HTTPStorages, WebKit,
+    Preferences, Application Scripts, launch agents whose program is gone, unknown top-level
+    `~/Library` folders and (with Full Disk Access) Containers and Group Containers. An item counts
+    only if no installed app or command owns it (bundle ID, vendor, signing team or name), it isn't
+    part of macOS, and no file in it changed in the last three days. Every row has a warning and is
+    left out of bulk cleaning.
+  - **System & apps**: Trash, logs, update leftovers, Safari, Chrome, Brave, Edge, Firefox, Arc/Dia,
+    Vivaldi/Opera, Spotify, Slack, Teams, Discord, Zoom, Notion/Figma/Obsidian/Linear, Steam,
+    Adobe media cache and Plex caches.
 
   Every row has a **Clear** button; each card has **Clean All**, and the header has **Clean Safe
   Caches**. Bulk actions skip anything with a warning sign (Trash, old sessions, models, Docker

@@ -5,6 +5,8 @@ extension CleanCategory {
         switch self {
         case .developer: .blue
         case .ai: .purple
+        case .misc: .orange
+        case .leftovers: .brown
         case .system: .teal
         }
     }

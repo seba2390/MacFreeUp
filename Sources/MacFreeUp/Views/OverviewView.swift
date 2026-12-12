@@ -417,7 +417,7 @@ private struct TargetRow: View {
         .popover(isPresented: $showInfo, arrowEdge: .bottom) { TargetInfo(target: target) }
         .contextMenu {
             if case .folders = target.engine {
-                ForEach(target.existingPaths, id: \.self) { p in
+                ForEach(target.existingPaths.prefix(CleanTarget.listLimit), id: \.self) { p in
                     Button("Show \(Fmt.tilde(p)) in Finder") { model.reveal(p) }
                 }
                 Button("Copy Paths") { model.copyPath(target.existingPaths.joined(separator: "\n")) }
@@ -522,9 +522,11 @@ private struct TargetInfo: View {
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             case .folders:
+                let existing = target.existingPaths
                 Divider()
-                Text("Folders").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                ForEach(target.existingPaths, id: \.self) { p in
+                Text(target.deleteItems ? "Items (\(existing.count))" : "Folders")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(existing.prefix(CleanTarget.listLimit), id: \.self) { p in
                     HStack {
                         Text(Fmt.tilde(p))
                             .font(.callout.monospaced())
@@ -536,6 +538,10 @@ private struct TargetInfo: View {
                             .buttonStyle(.borderless)
                             .help("Show in Finder")
                     }
+                }
+                if existing.count > CleanTarget.listLimit {
+                    Text("…and \(existing.count - CleanTarget.listLimit) more")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
