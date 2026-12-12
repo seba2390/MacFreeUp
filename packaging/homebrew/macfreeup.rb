@@ -17,9 +17,8 @@ cask "macfreeup" do
   app "MacFreeUp.app"
 
   # The app is not notarized yet; without this, macOS blocks its first launch.
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/MacFreeUp.app"]
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/MacFreeUp.app"]
   end
 
   zap trash: [
