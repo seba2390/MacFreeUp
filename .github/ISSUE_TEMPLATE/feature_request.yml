@@ -1,0 +1,11 @@
+name: Feature request
+description: A cache, tool or idea MacFreeUp should know about
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should MacFreeUp do?
+      description: For a new cache or tool, say where it keeps its files and whether they are safe to delete.
+    validations:
+      required: true

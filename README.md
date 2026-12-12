@@ -1,93 +1,34 @@
-# MacFreeUp
+<p align="center">
+  <img src="Resources/AppIcon-1024.png" width="128" alt="MacFreeUp icon">
+</p>
 
-A small, fast, native macOS app for finding out what's using disk space and freeing it safely.
-SwiftUI, no dependencies, ~1 MB, Apple Silicon only (macOS 14+).
+<h1 align="center">MacFreeUp</h1>
 
-## Pages
+<p align="center">
+  <a href="https://github.com/seba2390/MacFreeUp/actions/workflows/ci.yml"><img src="https://github.com/seba2390/MacFreeUp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/seba2390/MacFreeUp/releases/latest"><img src="https://img.shields.io/github/v/release/seba2390/MacFreeUp" alt="Release"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-blue" alt="macOS 14+">
+  <img src="https://img.shields.io/badge/Apple%20Silicon%20%2B%20Intel-universal-lightgrey" alt="Universal">
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green" alt="License"></a>
+</p>
 
-- **Overview**: free space, how much can be freed, and a disk bar split by category. Below it, one
-  card per category with every cache found on this Mac (tools that aren't installed are hidden):
-  - **Developer tools** (~70 entries): Xcode (and archives), SwiftPM, CocoaPods, Docker (through
-    the `docker` CLI), Lima/Colima, Bazel, Homebrew, npm, Yarn, pnpm, Bun, Deno, Metro, Playwright,
-    Puppeteer, Selenium, Cypress, uv, pip, virtualenv/Hatch/PDM, Poetry, conda, pyenv, mise/asdf/rbenv,
-    pre-commit, Cargo, rustup, sccache, ccache, vcpkg/Conan, Zig, Go, Gradle, Maven, sbt, Android
-    Studio, JetBrains, VS Code, VSCodium, Zed, Sublime Text, Nova, Warp, GitHub Desktop and other Git
-    apps, Postman/Insomnia/Bruno, Unity/Unreal/Godot, Julia, R, Haskell, Hex, opam, cpanm, NuGet,
-    Dart, Lean, Terraform/Pulumi, Kubernetes, Vagrant, and **old extension versions** that VS Code,
-    Cursor, Windsurf and the other VS Code–based editors leave behind.
-  - **AI tools**: Claude app caches and Cowork VM, Claude Code, Codex, Pi, Copilot CLI and Windsurf
-    old sessions, old Claude Code / Cursor CLI versions, Cline / Roo Code / Kilo Code old tasks,
-    OpenCode, Goose, Amp, Factory Droid, Gemini CLI, Qwen Code, Continue, ChatGPT and Atlas,
-    Perplexity and Comet, Cursor, Windsurf, Antigravity, Trae, Kiro, Copilot, and downloaded models
-    (Hugging Face, PyTorch, Whisper, Keras and other ML libraries, llama.cpp, Ollama, LM Studio, Jan,
-    GPT4All, Msty, AnythingLLM, DiffusionBee).
-  - **Miscellaneous**: things that quietly pile up: unfinished browser downloads (often hidden) and
-    other hidden files in Downloads, byte-identical duplicate downloads ("file (1).pdf"),
-    installers in Downloads, screenshots older than a week, leftover "Install macOS" apps,
-    iPhone/iPad firmware files and backups, caches of removed apps, saved window state, zsh
-    completion dumps, broken command links and (with Full Disk Access) Mail attachment downloads.
-  - **Leftovers of removed apps**: one row per app or tool that is no longer installed, gathering
-    what it left across `~/Library`: Application Support, Caches, Logs, HTTPStorages, WebKit,
-    Preferences, Application Scripts, launch agents whose program is gone, unknown top-level
-    `~/Library` folders and (with Full Disk Access) Containers and Group Containers. An item counts
-    only if no installed app or command owns it (bundle ID, vendor, signing team or name), it isn't
-    part of macOS, and no file in it changed in the last three days. Every row has a warning and is
-    left out of bulk cleaning.
-  - **System & apps**: Trash, logs, update leftovers, Safari, Chrome, Brave, Edge, Firefox, Arc/Dia,
-    Vivaldi/Opera, Spotify, Slack, Teams, Discord, Zoom, Notion/Figma/Obsidian/Linear, Steam,
-    Adobe media cache and Plex caches.
+A small, fast, native macOS app that shows what's using your disk and frees it safely: developer
+and AI tool caches, old sessions and models, download clutter, and leftovers of apps you've
+deleted. It only lists what exists on your Mac, and anything that isn't recreated automatically
+carries a warning and stays out of bulk cleaning.
 
-  Every row has a **Clear** button; each card has **Clean All**, and the header has **Clean Safe
-  Caches**. Bulk actions skip anything with a warning sign (Trash, old sessions, models, Docker
-  volumes). After clearing, the item is measured again and its folders in the scan are rescanned.
-  Click a row for details and paths. Sizes from the last launch show instantly while they update.
-  Folders with millions of files (Bazel output bases) are measured for at most a few seconds and
-  shown as "≥ size". Clearing is instant: folders are renamed into a hidden holding folder and
-  deleted there in the background on 8 threads (leftovers are finished on the next launch).
-- **Explorer**: folders sorted by size. Double-click to go in, ⌘↑ to go up, hover a row to move it to
-  the Trash (with Undo), right-click for Finder, copy path or rescan.
-- **Build Artifacts**: rebuildable folders found by the scan (node_modules, Rust/Maven `target`,
-  venvs, Gradle `build`, Pods, `.next`, Swift `.build`, DerivedData, …), also below the depth limit.
-- **Large Files**: every file above the size threshold, also below the depth limit.
-
-## Fast scans
-
-- Directories are read with `getattrlistbulk`, which returns many entries per system call, on all
-  cores (or 3 threads in Gentle mode). Work is split dynamically, so one huge folder doesn't end up
-  on a single thread. `~/GitHub` (660k files, 100 GB) scans in about 3 seconds.
-- **Folder depth** (Settings, ⌘, or the Scan menu): folders are listed one by one only that many
-  levels below the scanned folder; deeper ones are just added up, without building a tree. Turn off
-  "Measure folders below the depth limit" to skip them entirely, which is the fastest option.
-  Double-click a folder at the limit to list it.
-- Never crosses onto other volumes, never follows symlinks, never opens cloud-storage mounts.
-
-## No permission prompts
-
-By default the scan skips the folders macOS asks about (Desktop, Documents, Downloads, iCloud Drive,
-other apps' containers) and says how many it skipped. Grant **Full Disk Access** once to include
-everything without any prompts, or choose "Ask Each Time". `make-app.sh` signs the app with your
-Apple Development certificate if you have one, so macOS remembers these permissions across rebuilds.
-
-## Safety
-
-- Personal files only ever go to the **Trash**, with Undo.
-- Permanent deletion is only offered for caches and build artifacts, and always asks first, listing
-  exactly what is deleted. Items whose app must be closed first stay disabled while it runs.
-
-## Build & install
+## Install
 
 ```bash
-./make-app.sh --install   # builds build/MacFreeUp.app and copies it to ~/Applications
+brew install --cask seba2390/tap/macfreeup
 ```
 
-Requires the Xcode command-line tools (Swift 5.10+). `MacFreeUp --benchmark <folder> [--depth N]`
-and `MacFreeUp --list-targets` run a scan or measure the caches from the terminal. The icon is drawn in code by
-`scripts/make-icon.swift`; run `scripts/make-icon.sh` to regenerate `Resources/AppIcon.icns`.
+Or download the zip from the [latest release](https://github.com/seba2390/MacFreeUp/releases/latest),
+unzip it and move MacFreeUp to Applications. For complete results, give it Full Disk Access in
+System Settings → Privacy & Security.
 
-Headless check without UI:
+To build from source: `./make-app.sh --install` (needs Xcode or its command line tools).
 
-```bash
-.build/arm64-apple-macosx/release/MacFreeUp --benchmark ~/GitHub
-```
+## License
 
-Open straight into a scan: `open ~/Applications/MacFreeUp.app --args --scan ~/GitHub`.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

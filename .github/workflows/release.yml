@@ -1,0 +1,123 @@
+name: Release
+
+# Push a tag like `v0.2.0` (matching CFBundleShortVersionString in Resources/Info.plist, with a
+# `## [0.2.0]` section in CHANGELOG.md) to build the universal app, check it on an Intel Mac,
+# publish the GitHub release and update the Homebrew cask in seba2390/homebrew-tap.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build universal app
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag, app version and changelog agree
+        id: version
+        run: |
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the app version $version in Resources/Info.plist"; exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: swift test
+      - run: ./make-app.sh --universal
+      - name: Runs on Apple Silicon
+        timeout-minutes: 5
+        run: build/MacFreeUp.app/Contents/MacOS/MacFreeUp --list-targets | tail -n 1
+      - name: Zip
+        run: |
+          archs="$(lipo -archs build/MacFreeUp.app/Contents/MacOS/MacFreeUp)"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "::error::Got $archs"; exit 1; }
+          name="MacFreeUp-${GITHUB_REF_NAME}-macos-universal.zip"
+          ditto -c -k --keepParent build/MacFreeUp.app "$name"
+          shasum -a 256 "$name" > "$name.sha256"
+          cat "$name.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: MacFreeUp-*.zip*
+          retention-days: 1
+
+  intel-check:
+    name: Runs on an Intel Mac
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Unpack and run it
+        timeout-minutes: 5
+        run: |
+          ditto -x -k MacFreeUp-*.zip .
+          test "$(uname -m)" = x86_64
+          MacFreeUp.app/Contents/MacOS/MacFreeUp --list-targets | tail -n 1
+
+  publish:
+    name: Publish the release
+    needs: [build, intel-check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 {f=1; next} f && /^## \[/ {exit} f' CHANGELOG.md > notes.md
+          printf '\n## Install\n\n```bash\nbrew install --cask seba2390/tap/macfreeup\n```\n\nOr download the zip below (Apple Silicon and Intel, macOS 14 or later), unzip it and move MacFreeUp to Applications.\n' >> notes.md
+          prerelease=()
+          [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" MacFreeUp-*.zip MacFreeUp-*.zip.sha256 \
+            --title "MacFreeUp $VERSION" --notes-file notes.md --verify-tag "${prerelease[@]}"
+
+  homebrew:
+    # `brew install --cask seba2390/tap/macfreeup` follows stable releases (not `v1.2.3-beta`).
+    name: Update the Homebrew cask
+    needs: [build, publish]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    env:
+      HAS_TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Push the new cask
+        if: env.HAS_TAP_KEY == 'true'
+        env:
+          # A deploy key with write access to seba2390/homebrew-tap.
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          sha="$(cut -d' ' -f1 MacFreeUp-*.zip.sha256)"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$TAP_KEY" > ~/.ssh/tap && chmod 600 ~/.ssh/tap
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:seba2390/homebrew-tap.git tap
+          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$sha/" packaging/homebrew/macfreeup.rb > tap/Casks/macfreeup.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/macfreeup.rb
+          git diff --cached --quiet && { echo "Cask already up to date"; exit 0; }
+          git commit -m "MacFreeUp $VERSION"
+          git push origin HEAD
+      - if: env.HAS_TAP_KEY != 'true'
+        run: echo "::warning::HOMEBREW_TAP_DEPLOY_KEY isn't set, so the Homebrew cask wasn't updated."

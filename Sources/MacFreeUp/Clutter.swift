@@ -86,7 +86,7 @@ enum Clutter {
     }
 
     /// "Report (1).pdf" → "Report.pdf".
-    private static func originalName(of name: String) -> String? {
+    static func originalName(of name: String) -> String? {
         let range = NSRange(name.startIndex..., in: name)
         guard let m = copyPattern.firstMatch(in: name, range: range),
               let base = Range(m.range(at: 1), in: name) else { return nil }

@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "MacFreeUp",
             path: "Sources/MacFreeUp"
-        )
+        ),
+        .testTarget(
+            name: "MacFreeUpTests",
+            dependencies: ["MacFreeUp"],
+            path: "Tests/MacFreeUpTests"
+        ),
     ]
 )

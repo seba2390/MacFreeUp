@@ -329,6 +329,6 @@ enum Docker {
         case "TB": mult = 1e12
         default: mult = 1
         }
-        return Int64(value * mult)
+        return Int64((value * mult).rounded())
     }
 }

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Apple Silicon and Intel, so both halves of the universal app are built and tested.
+    name: build + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+      - name: Find and measure the catalog on a real Mac
+        timeout-minutes: 5
+        run: .build/debug/MacFreeUp --list-targets
+
+  app:
+    name: universal app
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./make-app.sh --universal
+      - name: Both architectures are in the app
+        run: |
+          archs="$(lipo -archs build/MacFreeUp.app/Contents/MacOS/MacFreeUp)"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "::error::Got $archs"; exit 1; }
+      - run: ditto -c -k --keepParent build/MacFreeUp.app MacFreeUp-macos-universal.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MacFreeUp-${{ github.sha }}
+          path: MacFreeUp-macos-universal.zip
+          retention-days: 7
