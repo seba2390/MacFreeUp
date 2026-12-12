@@ -4,6 +4,7 @@ import SwiftUI
 struct MacFreeUpApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model: AppModel
+    @State private var updater = Updater()
 
     init() {
         let args = CommandLine.arguments
@@ -23,10 +24,16 @@ struct MacFreeUpApp: App {
         WindowGroup("MacFreeUp") {
             ContentView()
                 .environment(model)
+                .environment(updater)
                 .frame(minWidth: 980, minHeight: 620)
+                .task { updater.start() }
         }
         .defaultSize(width: 1180, height: 780)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await updater.check(manual: true) } }
+                    .disabled({ if case .installing = updater.phase { return true } else { return false } }())
+            }
             CommandGroup(after: .newItem) {
                 Button("Scan Home Folder") { model.startScan(path: NSHomeDirectory()) }
                     .keyboardShortcut("r")

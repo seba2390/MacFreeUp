@@ -6,6 +6,24 @@ All notable changes to MacFreeUp are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- **Updates inside the app.** MacFreeUp checks for a new version at launch and twice a day.
+  When there is one, Update downloads it, checks it, puts it in place and restarts MacFreeUp,
+  which then shows what changed. Installed with Homebrew, it updates through Homebrew. You can
+  also use **MacFreeUp → Check for Updates…**, skip a version, or turn the checks off in Settings.
+
+### Changed
+
+- **No permission prompts at launch.** Downloads and the Desktop are only checked once you grant
+  Full Disk Access (one grant, no prompts) or choose **Ask Each Time**; a card on the Overview
+  offers both.
+- **Updates keep MacFreeUp's permissions.** Releases are now always signed with the same
+  certificate, so macOS no longer treats each new version as a new app and asks again. This
+  takes effect from the next update: after installing 0.2.0, grant Full Disk Access once more.
+
 ## [0.1.0] - 2026-12-12
 
 First public release.

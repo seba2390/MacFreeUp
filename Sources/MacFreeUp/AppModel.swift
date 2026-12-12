@@ -85,6 +85,7 @@ final class AppModel {
     @ObservationIgnored private var searchGeneration = 0
     @ObservationIgnored private var lastTrash: [(original: String, trashed: URL)] = []
     @ObservationIgnored private var observedSessionAge: Int
+    @ObservationIgnored private var observedSkipProtected: Bool
     @ObservationIgnored private let measureQueue: OperationQueue = {
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 6
@@ -94,6 +95,7 @@ final class AppModel {
 
     init() {
         observedSessionAge = settings.sessionAgeDays
+        observedSkipProtected = settings.skipProtected
         Deleter.shared.onChange = { [weak self] busy in
             self?.freeingSpace = busy
             self?.volume = .read()
@@ -120,7 +122,7 @@ final class AppModel {
         let fda = Privacy.hasFullDiskAccess()
         if fda != hasFullDiskAccess {
             hasFullDiskAccess = fda
-            measureTargets(ids: Set(targets.filter(\.blocked).map(\.id)))
+            loadTargets()   // finds what lives in protected folders, and measures what was blocked
         }
         volume = .read()
     }
@@ -364,7 +366,14 @@ final class AppModel {
     /// Scans again with the folders macOS asks about included.
     func includeProtectedAndRescan() {
         settings.skipProtected = false
+        settingsChanged()
         startScan()
+    }
+
+    /// From the Overview's privacy card: read Downloads and the Desktop, letting macOS ask.
+    func askForProtectedFolders() {
+        settings.skipProtected = false
+        settingsChanged()
     }
 
     // MARK: Removing things
@@ -520,8 +529,9 @@ final class AppModel {
 
     /// Call when settings that change the catalog were edited.
     func settingsChanged() {
-        if settings.sessionAgeDays != observedSessionAge {
+        if settings.sessionAgeDays != observedSessionAge || settings.skipProtected != observedSkipProtected {
             observedSessionAge = settings.sessionAgeDays
+            observedSkipProtected = settings.skipProtected
             loadTargets()
         }
     }

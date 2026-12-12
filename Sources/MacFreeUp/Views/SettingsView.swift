@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage(Updater.autoCheckKey) private var checkForUpdates = true
 
     var body: some View {
         @Bindable var settings = model.settings
@@ -64,6 +65,7 @@ struct SettingsView: View {
                     Text("Desktop, Documents, Downloads, iCloud Drive and other apps' data. With Full Disk Access everything is scanned and nothing is asked.")
                 }
                 .disabled(model.hasFullDiskAccess)
+                .onChange(of: settings.skipProtected) { model.settingsChanged() }
             }
 
             Section("Cleaning") {
@@ -73,6 +75,14 @@ struct SettingsView: View {
                     }
                 }
                 .onChange(of: settings.sessionAgeDays) { model.settingsChanged() }
+            }
+
+            Section("Updates") {
+                Toggle(isOn: $checkForUpdates) {
+                    Text("Check for updates automatically")
+                    Text("Asks GitHub for the latest release at launch and twice a day. Nothing about you or your Mac is sent.")
+                }
+                LabeledContent("Version", value: Updater.currentVersion)
             }
         }
         .formStyle(.grouped)
