@@ -68,11 +68,16 @@ struct Card<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
+        // The shadow belongs to the background shape only: a shadow on the whole card would
+        // render all of its contents off-screen again on every scrolled frame.
         content
             .padding(padding)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+            }
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
-            .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
     }
 }
 

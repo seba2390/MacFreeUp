@@ -73,7 +73,11 @@ struct CleanTarget: Identifiable {
     /// Measuring stopped at `measureBudget`: `size` is a lower bound.
     var partial = false
 
+    /// Checks the disk: use for cleaning and measuring, off the main thread.
     var existingPaths: [String] { paths.filter { FileManager.default.fileExists(atPath: $0) } }
+    /// `existingPaths` as of the last measurement, for the UI, which mustn't touch the disk
+    /// while it draws.
+    var presentPaths: [String] = []
 
     var isInstalled: Bool {
         switch engine {
@@ -89,13 +93,14 @@ struct CleanTarget: Identifiable {
         olderThanDays.map { Date().addingTimeInterval(-Double($0) * 86_400) }
     }
 
-    /// Name of a blocking app that is running right now, if any.
-    var runningBlocker: String? {
-        let running = quitFirst.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
-        return running ? (quitName ?? "the app") : nil
+    /// Name of a blocking app among `running` (bundle IDs of running apps), if any.
+    func blocker(running: Set<String>) -> String? {
+        quitFirst.contains(where: running.contains) ? (quitName ?? "the app") : nil
     }
 
-    var canClean: Bool { (size ?? 0) > 0 && !blocked && unavailable == nil && runningBlocker == nil }
+    func canClean(running: Set<String>) -> Bool {
+        (size ?? 0) > 0 && !blocked && unavailable == nil && blocker(running: running) == nil
+    }
 
     var confirmText: String {
         switch engine {
@@ -104,7 +109,7 @@ struct CleanTarget: Identifiable {
         case .docker(.volumes):
             return "Runs `docker volume prune --all --force`: removes every volume no container uses.\n\n" + (warning ?? "")
         case .folders:
-            let existing = existingPaths
+            let existing = presentPaths
             let shown = existing.prefix(Self.listLimit).map(Fmt.tilde)
             var list = shown.joined(separator: "\n")
             if existing.count > shown.count { list += "\n…and \(existing.count - shown.count) more" }
@@ -128,6 +133,8 @@ struct CleanTarget: Identifiable {
         var unavailable: String?
         /// Stopped at the time budget; `bytes` is a lower bound.
         var partial = false
+        /// The target's paths that exist, when this measurement checked.
+        var present: [String]?
     }
 
     static func measure(_ target: CleanTarget) -> Measurement {
@@ -138,7 +145,7 @@ struct CleanTarget: Identifiable {
             case .failure(let e): return Measurement(unavailable: e.message)
             }
         case .folders:
-            var m = Measurement()
+            var m = Measurement(present: target.existingPaths)
             let deadline = Date().addingTimeInterval(target.measureBudget)
             // The paths are measured side by side, sharing one time budget.
             let lock = NSLock()

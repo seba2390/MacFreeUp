@@ -66,8 +66,9 @@ final class AppModel {
     var isDeleting = false
     var volume = VolumeInfo.read()
     var hasFullDiskAccess = Privacy.hasFullDiskAccess()
-    /// Bumped when apps launch or quit, so "quit X first" states refresh.
-    var runningAppsRevision = 0
+    /// Bundle IDs of running apps, kept current by launch and quit notifications, so rows can
+    /// tell "quit X first" without asking the system while they draw.
+    var runningBundleIDs: Set<String> = AppModel.currentRunningIDs()
     var searchText = ""
     var searchHits: [SearchHit] = []
     var toast: ToastMessage?
@@ -102,7 +103,8 @@ final class AppModel {
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.runningAppsRevision &+= 1
+                let ids = AppModel.currentRunningIDs()
+                if self?.runningBundleIDs != ids { self?.runningBundleIDs = ids }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
@@ -485,6 +487,10 @@ final class AppModel {
 
     private static let sizeCacheKey = "targetSizes"
 
+    static func currentRunningIDs() -> Set<String> {
+        Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    }
+
     @ObservationIgnored private var catalogGeneration = 0
 
     /// Builds the catalog in the background (it lists Downloads and compares duplicate files),
@@ -494,7 +500,11 @@ final class AppModel {
         let generation = catalogGeneration
         let age = settings.sessionAgeDays
         DispatchQueue.global(qos: .userInitiated).async {
-            let found = CleanTarget.catalog(sessionAgeDays: age).filter(\.isInstalled)
+            let found = CleanTarget.catalog(sessionAgeDays: age).filter(\.isInstalled).map { t in
+                var t = t
+                t.presentPaths = t.existingPaths
+                return t
+            }
             DispatchQueue.main.async {
                 guard generation == self.catalogGeneration else { return }
                 let cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
@@ -610,19 +620,48 @@ final class AppModel {
         live.timer?.invalidate()
         liveMeasures[id] = nil
         liveFileCounts[id] = nil
-        store(id, CleanTarget.Measurement(bytes: live.bytes, blocked: live.blocked, partial: live.incomplete))
+        store(id, CleanTarget.Measurement(bytes: live.bytes, blocked: live.blocked, partial: live.incomplete), now: true)
     }
 
-    private func store(_ id: String, _ r: CleanTarget.Measurement) {
-        measuringTargets.remove(id)
-        guard let i = targets.firstIndex(where: { $0.id == id }) else { return }
-        targets[i].size = r.unavailable == nil ? r.bytes : nil
-        targets[i].blocked = r.blocked
-        targets[i].unavailable = r.unavailable
-        targets[i].stale = false
-        targets[i].partial = r.partial
+    @ObservationIgnored private var pendingResults: [String: CleanTarget.Measurement] = [:]
+    @ObservationIgnored private var flushScheduled = false
+
+    /// Records a measurement. Results are applied in batches (about ten times a second), so the
+    /// many results of a full measurement redraw the overview a few times instead of once each.
+    /// `now` applies it at once, for results the user is waiting on (after clearing).
+    private func store(_ id: String, _ r: CleanTarget.Measurement, now: Bool = false) {
+        pendingResults[id] = r
+        if now {
+            flushResults()
+        } else if !flushScheduled {
+            flushScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.flushResults() }
+        }
+    }
+
+    private func flushResults() {
+        flushScheduled = false
+        guard !pendingResults.isEmpty else { return }
+        let results = pendingResults
+        pendingResults = [:]
+        // Change the observed collections once each, not once per result.
+        var updated = targets
+        var measuring = measuringTargets
         var cache = UserDefaults.standard.dictionary(forKey: Self.sizeCacheKey) as? [String: NSNumber] ?? [:]
-        if r.unavailable == nil { cache[id] = NSNumber(value: r.bytes) } else { cache[id] = nil }
+        let index = Dictionary(updated.indices.map { (updated[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
+        for (id, r) in results {
+            measuring.remove(id)
+            guard let i = index[id] else { continue }
+            updated[i].size = r.unavailable == nil ? r.bytes : nil
+            updated[i].blocked = r.blocked
+            updated[i].unavailable = r.unavailable
+            updated[i].stale = false
+            updated[i].partial = r.partial
+            if let present = r.present { updated[i].presentPaths = present }
+            cache[id] = r.unavailable == nil ? NSNumber(value: r.bytes) : nil
+        }
+        targets = updated
+        measuringTargets = measuring
         UserDefaults.standard.set(cache, forKey: Self.sizeCacheKey)
     }
 
@@ -650,7 +689,7 @@ final class AppModel {
                 let after = CleanTarget.measure(t)
                 freed += max(before - after.bytes, 0)
                 DispatchQueue.main.async {
-                    self.store(t.id, after)
+                    self.store(t.id, after, now: true)
                     self.busyTargets.remove(t.id)
                 }
             }

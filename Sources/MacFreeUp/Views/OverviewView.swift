@@ -27,7 +27,8 @@ private struct SummaryCard: View {
     @State private var confirm = false
 
     var body: some View {
-        let safe = model.targets.filter { $0.isSafe && $0.canClean }
+        let running = model.runningBundleIDs
+        let safe = model.targets.filter { $0.isSafe && $0.canClean(running: running) }
         let safeSize = safe.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
         let measuring = !model.measuringTargets.isEmpty
         Card(padding: 20) {
@@ -284,7 +285,7 @@ private struct CategorySection: View {
     private static let emptyBelow: Int64 = 1_000_000
 
     var body: some View {
-        let _ = model.runningAppsRevision
+        let running = model.runningBundleIDs
         let all = model.targets.filter { $0.category == category }
             .sorted { ($0.size ?? -1, $1.title) > ($1.size ?? -1, $0.title) }
         let isEmpty: (CleanTarget) -> Bool = {
@@ -294,7 +295,7 @@ private struct CategorySection: View {
         let shown = showEmpty ? all : all.filter { !isEmpty($0) }
         let hidden = all.count - all.filter { !isEmpty($0) }.count
         let total = all.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
-        let safe = all.filter { $0.isSafe && $0.canClean }
+        let safe = all.filter { $0.isSafe && $0.canClean(running: running) }
         let safeSize = safe.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
 
         if !all.isEmpty {
@@ -370,7 +371,8 @@ private struct TargetRow: View {
     var body: some View {
         let busy = model.busyTargets.contains(target.id)
         let measuring = model.measuringTargets.contains(target.id)
-        let blocker = target.runningBlocker
+        let blocker = target.blocker(running: model.runningBundleIDs)
+        let canClean = target.canClean(running: model.runningBundleIDs)
         HStack(spacing: 10) {
             IconTile(symbol: target.symbol, tint: target.category.tint, size: 28)
             VStack(alignment: .leading, spacing: 1) {
@@ -400,7 +402,7 @@ private struct TargetRow: View {
                     Button("Clear") { confirm = true }
                         .controlSize(.small)
                         .frame(width: 56)
-                        .disabled(!target.canClean)
+                        .disabled(!canClean)
                         .help(blocker.map { "Quit \($0) before clearing this" } ?? "Delete these files")
                 }
             }
@@ -417,14 +419,14 @@ private struct TargetRow: View {
         .popover(isPresented: $showInfo, arrowEdge: .bottom) { TargetInfo(target: target) }
         .contextMenu {
             if case .folders = target.engine {
-                ForEach(target.existingPaths.prefix(CleanTarget.listLimit), id: \.self) { p in
+                ForEach(target.presentPaths.prefix(CleanTarget.listLimit), id: \.self) { p in
                     Button("Show \(Fmt.tilde(p)) in Finder") { model.reveal(p) }
                 }
-                Button("Copy Paths") { model.copyPath(target.existingPaths.joined(separator: "\n")) }
+                Button("Copy Paths") { model.copyPath(target.presentPaths.joined(separator: "\n")) }
                 Divider()
             }
             Button("Measure Again") { model.measureTargets(ids: [target.id]) }
-            Button("Clear…") { confirm = true }.disabled(!target.canClean)
+            Button("Clear…") { confirm = true }.disabled(!canClean)
         }
         .confirmationDialog("Clear \(Fmt.size(target.size ?? 0)) from \(target.title)?", isPresented: $confirm) {
             Button("Clear", role: .destructive) { model.clean(target) }
@@ -522,7 +524,7 @@ private struct TargetInfo: View {
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             case .folders:
-                let existing = target.existingPaths
+                let existing = target.presentPaths
                 Divider()
                 Text(target.deleteItems ? "Items (\(existing.count))" : "Folders")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
