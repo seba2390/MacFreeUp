@@ -24,8 +24,10 @@ brew install --cask seba2390/tap/macfreeup
 ```
 
 Or download the zip from the [latest release](https://github.com/seba2390/MacFreeUp/releases/latest),
-unzip it and move MacFreeUp to Applications. For complete results, give it Full Disk Access in
-System Settings → Privacy & Security.
+unzip it and move MacFreeUp to Applications. It isn't notarized yet, so macOS blocks the first
+launch; allow it once with `xattr -dr com.apple.quarantine /Applications/MacFreeUp.app`.
+
+For complete results, give MacFreeUp Full Disk Access in System Settings → Privacy & Security.
 
 To build from source: `./make-app.sh --install` (needs Xcode or its command line tools).
 
